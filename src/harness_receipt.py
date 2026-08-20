@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""HarnessScope v0.1: privacy-first structural cards for synthetic Agent logs.
+"""HarnessReceipt v0.1: privacy-first structural cards for synthetic Agent logs.
 
 The observer never executes events from the source. Its JSON output contains
 counts, categories, hashes and bounded status labels, not prompt or tool text.

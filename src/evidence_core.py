@@ -39,7 +39,7 @@ def normalized_scope(scope: dict[str, Any]) -> dict[str, Any]:
 
 
 def scope_key_for(scope: dict[str, Any]) -> str:
-    return canonical_sha256({"schema": "harnessscope.scope.v0", "scope": normalized_scope(scope)})
+    return canonical_sha256({"schema": "harnessreceipt.scope.v0", "scope": normalized_scope(scope)})
 
 
 def make_envelope(
@@ -80,7 +80,7 @@ def make_envelope(
         raise EvidenceError("verified scope_key must be computed from normalized scope")
 
     envelope = {
-        "schema": "harnessscope.evidence.v0",
+        "schema": "harnessreceipt.evidence.v0",
         "source_id": source_id,
         "source_kind": source_kind,
         "scope_key": scope_key,
@@ -152,7 +152,7 @@ def make_subset_relation_proof(
     if subset.get("claim_kind") != total.get("claim_kind") or subset.get("unit") != total.get("unit"):
         raise EvidenceError("relation proof requires matching claim and unit")
     body = {
-        "schema": "harnessscope.subset-relation.v0",
+        "schema": "harnessreceipt.subset-relation.v0",
         "relation": "SUBSET_OF",
         "subset_source_id": subset.get("source_id"),
         "total_source_id": total.get("source_id"),
@@ -195,7 +195,7 @@ def _relation_proof_valid(
         return False
     return all(
         (
-            proof.get("schema") == "harnessscope.subset-relation.v0",
+            proof.get("schema") == "harnessreceipt.subset-relation.v0",
             proof.get("relation") == "SUBSET_OF",
             proof.get("subset_source_id") == subset.get("source_id"),
             proof.get("total_source_id") == total.get("source_id"),

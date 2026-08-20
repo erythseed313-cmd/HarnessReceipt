@@ -104,8 +104,8 @@ def _read_receipt(path: Path | None, transcript_sha256: str) -> tuple[str | None
         return None, {}
     raw = path.read_bytes()
     value = json.loads(raw)
-    if not isinstance(value, dict) or value.get("schema") != "harnessscope.codex-probe-receipt.v0":
-        raise ValueError("not a HarnessScope Codex probe receipt")
+    if not isinstance(value, dict) or value.get("schema") != "harnessreceipt.codex-probe-receipt.v0":
+        raise ValueError("not a HarnessReceipt Codex probe receipt")
     if value.get("jsonl_sha256") != transcript_sha256:
         raise ValueError("Codex probe receipt is not bound to this JSONL")
     return _sha256_bytes(raw), value

@@ -1,6 +1,6 @@
 # Contributing
 
-HarnessScope welcomes small, evidence-backed changes.
+HarnessReceipt welcomes small, evidence-backed changes.
 
 Before proposing a change:
 
@@ -14,4 +14,4 @@ Adapter requests should include a link to the public schema or documentation whe
 
 Large rewrites, network services, telemetry, raw-content storage, and execution features are out of scope for the alpha preview unless first discussed as a design proposal.
 
-Unless explicitly stated otherwise, contributions intentionally submitted for inclusion in HarnessScope are licensed under Apache-2.0, as described by the repository's `LICENSE` file.
+Unless explicitly stated otherwise, contributions intentionally submitted for inclusion in HarnessReceipt are licensed under Apache-2.0, as described by the repository's `LICENSE` file.

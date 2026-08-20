@@ -1,6 +1,6 @@
 # Privacy model
 
-HarnessScope is designed to run locally and emit a reduced structural card. It has no telemetry, account system, cloud backend, or update checker.
+HarnessReceipt is designed to run locally and emit a reduced structural card. It has no telemetry, account system, cloud backend, or update checker.
 
 ## What cards are designed not to contain
 
@@ -24,7 +24,7 @@ Adapter input is treated as untrusted even when it self-reports a safe privacy s
 - Codex and OpenClaw receipt fields expose only bounded runtime facts in cards; proxy coordinates, credentials, local paths, process identifiers, and message bodies are not emitted.
 - OpenClaw transcript roles are trusted only when the receipt binds an explicit bounded role to the matching hash; legacy hash-only rows do not produce a positive role-binding claim.
 - Assertion-bridge scope values are replaced by per-field SHA-256 anchors before entering evidence envelopes; those hashes retain the guessability and linkage limits described above.
-- HarnessScope does not inspect operating-system side effects, network traffic, or hidden provider calls unless a bounded receipt is supplied.
+- HarnessReceipt does not inspect operating-system side effects, network traffic, or hidden provider calls unless a bounded receipt is supplied.
 
 ## Safe issue reports
 

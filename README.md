@@ -1,13 +1,13 @@
-# HarnessScope
+# HarnessReceipt
 
 <p align="center">
-  <img src="assets/harnessscope-mark-1024.png" width="160" alt="HarnessScope interlocking HS logo">
+  <img src="assets/harnessreceipt-mark-1024.png" width="160" alt="HarnessReceipt interlocking HR logo">
 </p>
 
-HarnessScope is a local, read-only evidence lens for agent harness ledgers.
+HarnessReceipt is a local, read-only evidence lens for agent harness ledgers.
 It turns supported session artifacts into content-free structural cards: model-call lower bounds, tool-action chains, permission outcomes, bounded effect fingerprints, and explicit unknowns.
 
-**Research preview.** HarnessScope is not a sandbox, policy engine, billing meter, or security certification.
+**Research preview.** HarnessReceipt is not a sandbox, policy engine, billing meter, or security certification.
 
 Created by **Eryth & MLQ**.
 
@@ -23,7 +23,7 @@ Agent interfaces often flatten several different facts into one friendly timelin
 - an external effect;
 - a durable record that can survive interruption.
 
-Those layers are related, but they are not interchangeable. HarnessScope keeps them separate and refuses to promote missing evidence into success.
+Those layers are related, but they are not interchangeable. HarnessReceipt keeps them separate and refuses to promote missing evidence into success.
 
 ## Current adapters
 
@@ -40,12 +40,12 @@ Adapter support means “the recorded fields can be interpreted within documente
 
 ## Quick start
 
-HarnessScope currently uses only the Python standard library.
+HarnessReceipt currently uses only the Python standard library.
 
 ```bash
-python3 src/harness_scope.py workbuddy \
+python3 src/harness_receipt.py workbuddy \
   --input examples/workbuddy.synthetic.jsonl \
-  --output /tmp/harnessscope-card.json
+  --output /tmp/harnessreceipt-card.json
 
 python3 -m unittest discover -s tests -v
 ```
@@ -57,7 +57,7 @@ Every supported adapter projects upstream event, tool, model, status, receipt, a
 ## Claude Code example
 
 ```bash
-python3 src/harness_scope.py claude-code \
+python3 src/harness_receipt.py claude-code \
   --transcript examples/claude-code.synthetic.jsonl \
   --cli-result examples/claude-code.synthetic.cli.json \
   --workspace-root examples/cc-workspace \
@@ -65,17 +65,17 @@ python3 src/harness_scope.py claude-code \
   --output /tmp/claude-code.card.json
 ```
 
-Claude Code may split one assistant response across multiple JSONL rows. HarnessScope deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. Plan-mode self-restraint is not called a permission denial unless a tool attempt and denial receipt are both observed.
+Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. Plan-mode self-restraint is not called a permission denial unless a tool attempt and denial receipt are both observed.
 
 ## Codex CLI and OpenClaw
 
 ```bash
-python3 src/harness_scope.py codex-cli \
+python3 src/harness_receipt.py codex-cli \
   --transcript SYNTHETIC_CODEX_EXEC.jsonl \
   --receipt CONTENT_FREE_CODEX_RECEIPT.json \
   --output /tmp/codex-cli.card.json
 
-python3 src/harness_scope.py openclaw \
+python3 src/harness_receipt.py openclaw \
   --transcript SYNTHETIC_OPENCLAW_SESSION.jsonl \
   --receipt CONTENT_FREE_OPENCLAW_RECEIPT.json \
   --cli-result CONTENT_FREE_OPENCLAW_CLI_RESULT.json \
@@ -83,7 +83,7 @@ python3 src/harness_scope.py openclaw \
   --output /tmp/openclaw.card.json
 ```
 
-Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandbox rejection found only in agent-message text stays a candidate rather than a permission receipt. OpenClaw keeps visible session, run-level trajectory, and CLI delivery as distinct ledgers. HarnessScope preserves that separation and treats usage-bearing assistant messages only as a visible request lower bound. OpenClaw transcript receipt rows should carry `role: "visible_transcript"` or `role: "trajectory"`; legacy hash-only rows remain readable but role binding is reported as false rather than inferred.
+Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandbox rejection found only in agent-message text stays a candidate rather than a permission receipt. OpenClaw keeps visible session, run-level trajectory, and CLI delivery as distinct ledgers. HarnessReceipt preserves that separation and treats usage-bearing assistant messages only as a visible request lower bound. OpenClaw transcript receipt rows should carry `role: "visible_transcript"` or `role: "trajectory"`; legacy hash-only rows remain readable but role binding is reported as false rather than inferred.
 
 ## Evidence rules
 
@@ -110,4 +110,4 @@ Please do not upload real prompts, tool results, credentials, private paths, or 
 
 ## License
 
-HarnessScope is licensed under the [Apache License 2.0](LICENSE).
+HarnessReceipt is licensed under the [Apache License 2.0](LICENSE).

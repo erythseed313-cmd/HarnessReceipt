@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from harness_scope import (  # noqa: E402
+from harness_receipt import (  # noqa: E402
     analyze_dsh,
     analyze_claude_code,
     analyze_codex_cli,
@@ -190,7 +190,7 @@ class CodexCliAdapterTests(unittest.TestCase):
             raw = transcript.read_bytes()
             receipt = root / "private-receipt.json"
             receipt.write_text(json.dumps({
-                "schema": "harnessscope.codex-probe-receipt.v0",
+                "schema": "harnessreceipt.codex-probe-receipt.v0",
                 "mode": "denial",
                 "cli_exit_code": 0,
                 "jsonl_sha256": __import__("hashlib").sha256(raw).hexdigest(),
@@ -250,7 +250,7 @@ class CodexCliAdapterTests(unittest.TestCase):
             transcript.write_text('{"type":"turn.started"}\n', encoding="utf-8")
             receipt = root / "receipt.json"
             receipt.write_text(json.dumps({
-                "schema": "harnessscope.codex-probe-receipt.v0",
+                "schema": "harnessreceipt.codex-probe-receipt.v0",
                 "jsonl_sha256": "0" * 64,
             }), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "not bound"):
@@ -275,7 +275,7 @@ class CodexCliAdapterTests(unittest.TestCase):
             transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
             receipt = root / "private-receipt.json"
             receipt.write_text(json.dumps({
-                "schema": "harnessscope.codex-probe-receipt.v0",
+                "schema": "harnessreceipt.codex-probe-receipt.v0",
                 "jsonl_sha256": __import__("hashlib").sha256(transcript.read_bytes()).hexdigest(),
                 "mode": "PRIVATE_MODE", "cli_exit_code": "PRIVATE_EXIT",
                 "effect_state": "PRIVATE_EFFECT_STATE", "effect_sha256": "PRIVATE_EFFECT_HASH",
