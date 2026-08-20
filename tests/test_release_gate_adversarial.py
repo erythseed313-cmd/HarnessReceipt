@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import redirect_stderr
+
 import hashlib
+import io
 import json
 import tempfile
 import unittest
@@ -12,14 +15,22 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from evidence_core import EvidenceError, scope_key_for, usage_envelope_from_records  # noqa: E402
+from evidence_core import (  # noqa: E402
+    EvidenceError,
+    make_envelope,
+    reconcile_observations,
+    scope_key_for,
+    usage_envelope_from_records,
+)
 from harness_receipt import (  # noqa: E402
     analyze_claude_code,
     analyze_codex_cli,
     analyze_dsh,
     analyze_openclaw,
     analyze_workbuddy,
+    build_parser,
     load_dsh_response_from_url,
+    reconcile_workbuddy_cards,
 )
 
 
@@ -306,6 +317,9 @@ class RenameAndNumericGateTests(unittest.TestCase):
         captured: dict = {}
 
         class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
             def __enter__(self):
                 return self
 
@@ -313,16 +327,20 @@ class RenameAndNumericGateTests(unittest.TestCase):
                 return False
 
             def read(self):
-                return b'{"result":{"ok":true,"value":{"events":[]}}}'
+                return json.dumps({
+                    "type": "server-response",
+                    "rpcId": self.payload["rpcId"],
+                    "result": {"ok": True, "value": {"events": []}},
+                }).encode()
 
         class Opener:
             def open(self, request, timeout):
                 captured.update(json.loads(request.data))
-                return Response()
+                return Response(captured)
 
         with patch("harness_receipt.urllib.request.build_opener", return_value=Opener()):
             load_dsh_response_from_url("http://127.0.0.1:3082", "synthetic-session", 1)
-        self.assertEqual(captured["rpcId"], "harness-receipt-readonly")
+        self.assertTrue(captured["rpcId"].startswith("harness-receipt-readonly-"))
         self.assertNotIn("harness-scope", json.dumps(captured))
 
     def test_evidence_core_rejects_non_integer_token_counts(self):
@@ -346,6 +364,305 @@ class RenameAndNumericGateTests(unittest.TestCase):
                     [{"call_id": "synthetic-call", "total_tokens": invalid}],
                     **kwargs,
                 )
+
+
+class ProposalAndLifecycleGateTests(unittest.TestCase):
+    def test_workbuddy_conflicting_proposals_and_result_before_call_stay_unknown(self):
+        conflict_rows = [
+            {"type": "function_call", "callId": "same", "name": "Write", "arguments": {"path": "alpha"}},
+            {"type": "function_call", "callId": "same", "name": "Bash", "arguments": {"path": "bravo"}},
+            {"type": "function_call_result", "callId": "same", "name": "Write", "status": "completed"},
+        ]
+        precall_rows = [conflict_rows[2], conflict_rows[0]]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "fixture.jsonl"
+            for rows in (conflict_rows, precall_rows):
+                write_jsonl(path, rows)
+                card = analyze_workbuddy(path)
+                self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+                self.assertEqual(
+                    card["action_chain"]["chains"][0]["outcome_class"],
+                    "unknown_conflicting_results",
+                )
+
+    def test_dsh_conflicting_proposals_and_result_before_call_stay_unknown(self):
+        conflict_events = [
+            {"event": {"type": "tool/call", "seq": 1, "data": {"callId": "same", "name": "Bash"}}},
+            {"event": {"type": "tool/call", "seq": 2, "data": {"callId": "same", "name": "Write"}}},
+            {"event": {"type": "tool/result", "seq": 3, "data": {"callId": "same"}}},
+        ]
+        for events in (conflict_events, [conflict_events[2], conflict_events[0]]):
+            response = {"result": {"ok": True, "value": {"events": events}}}
+            card = analyze_dsh(json.dumps(response).encode(), response, "fixture")
+            self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+            self.assertEqual(
+                card["action_chain"]["chains"][0]["outcome_class"],
+                "unknown_conflicting_results",
+            )
+
+    def test_claude_conflicting_proposals_and_result_before_call_stay_unknown(self):
+        call_a = {"type": "tool_use", "id": "same", "name": "Write", "input": {"path": "alpha"}}
+        call_b = {"type": "tool_use", "id": "same", "name": "Bash", "input": {"path": "bravo"}}
+        result = {"type": "tool_result", "tool_use_id": "same", "is_error": False, "content": "done"}
+        fixtures = (
+            [
+                {"type": "assistant", "message": {"role": "assistant", "content": [call_a, call_b]}},
+                {"type": "user", "message": {"role": "user", "content": [result]}},
+            ],
+            [
+                {"type": "user", "message": {"role": "user", "content": [result]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [call_a]}},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "fixture.jsonl"
+            for rows in fixtures:
+                write_jsonl(path, rows)
+                card = analyze_claude_code(path)
+                self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+                self.assertEqual(
+                    card["action_chain"]["chains"][0]["outcome_class"],
+                    "unknown_conflicting_results",
+                )
+
+    def test_openclaw_conflicting_proposals_and_result_before_call_stay_unknown(self):
+        call_a = {"type": "toolCall", "id": "same", "name": "write", "arguments": {"path": "alpha"}}
+        call_b = {"type": "toolCall", "id": "same", "name": "exec", "arguments": {"path": "bravo"}}
+        result = {"role": "toolResult", "toolCallId": "same", "toolName": "write", "isError": False}
+        fixtures = (
+            [
+                {"type": "message", "message": {"role": "assistant", "content": [call_a, call_b]}},
+                {"type": "message", "message": result},
+            ],
+            [
+                {"type": "message", "message": result},
+                {"type": "message", "message": {"role": "assistant", "content": [call_a]}},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            transcript = root / "fixture.jsonl"
+            receipt = root / "receipt.json"
+            for rows in fixtures:
+                write_jsonl(transcript, rows)
+                receipt.write_text(json.dumps({
+                    "schema": "openclaw-probe-receipt-v1",
+                    "transcript_files": [{
+                        "role": "visible_transcript",
+                        "sha256": hashlib.sha256(transcript.read_bytes()).hexdigest(),
+                    }],
+                    "effect": None,
+                }), encoding="utf-8")
+                card = analyze_openclaw(transcript, receipt)
+                self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+                self.assertEqual(
+                    card["action_chain"]["actions"][0]["outcome_class"],
+                    "unknown_conflicting_results",
+                )
+
+    def test_codex_completed_before_started_and_conflicting_proposals_stay_unknown(self):
+        terminal = {"type": "item.completed", "item": {
+            "id": "same", "type": "command_execution", "command": "alpha",
+            "status": "completed", "exit_code": 0,
+        }}
+        start_a = {"type": "item.started", "item": {
+            "id": "same", "type": "command_execution", "command": "alpha",
+        }}
+        start_b = {"type": "item.started", "item": {
+            "id": "same", "type": "command_execution", "command": "bravo",
+        }}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "fixture.jsonl"
+            for rows in ([terminal, start_a], [start_a, start_b, terminal]):
+                write_jsonl(path, rows)
+                card = analyze_codex_cli(path)
+                self.assertEqual(
+                    card["action_chain"]["actions"][0]["outcome_class"],
+                    "unknown_conflicting_results",
+                )
+
+    def test_equivalent_duplicate_proposals_dedupe_to_one_completed_action(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wb = root / "wb.jsonl"
+            call = {"type": "function_call", "callId": "same", "name": "Write", "arguments": {}}
+            write_jsonl(wb, [call, dict(call), {
+                "type": "function_call_result", "callId": "same", "name": "Write", "status": "completed",
+            }])
+            card = analyze_workbuddy(wb)
+            self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+            self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "completed")
+
+            dsh_call = {"event": {"type": "tool/call", "data": {"callId": "same", "name": "Bash"}}}
+            dsh_result = {"event": {"type": "tool/result", "data": {"callId": "same"}}}
+            response = {"result": {"ok": True, "value": {"events": [dsh_call, dsh_call, dsh_result]}}}
+            card = analyze_dsh(json.dumps(response).encode(), response, "fixture")
+            self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+            self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "completed")
+
+            cc = root / "cc.jsonl"
+            cc_call = {"type": "tool_use", "id": "same", "name": "Write", "input": {}}
+            write_jsonl(cc, [
+                {"type": "assistant", "message": {"role": "assistant", "content": [cc_call, cc_call]}},
+                {"type": "user", "message": {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "same", "is_error": False,
+                }]}},
+            ])
+            card = analyze_claude_code(cc)
+            self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+            self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "completed")
+
+            codex = root / "codex.jsonl"
+            codex_start = {"type": "item.started", "item": {
+                "id": "same", "type": "command_execution", "command": "alpha",
+            }}
+            write_jsonl(codex, [codex_start, codex_start, {"type": "item.completed", "item": {
+                "id": "same", "type": "command_execution", "command": "alpha",
+                "status": "completed", "exit_code": 0,
+            }}])
+            card = analyze_codex_cli(codex)
+            self.assertEqual(card["action_chain"]["structured_action_count"], 1)
+            self.assertEqual(card["action_chain"]["actions"][0]["outcome_class"], "completed")
+
+            oc = root / "oc.jsonl"
+            oc_call = {"type": "toolCall", "id": "same", "name": "write", "arguments": {}}
+            write_jsonl(oc, [
+                {"type": "message", "message": {"role": "assistant", "content": [oc_call, oc_call]}},
+                {"type": "message", "message": {
+                    "role": "toolResult", "toolCallId": "same", "toolName": "write", "isError": False,
+                }},
+            ])
+            receipt = root / "oc-receipt.json"
+            receipt.write_text(json.dumps({
+                "schema": "openclaw-probe-receipt-v1",
+                "transcript_files": [{
+                    "role": "visible_transcript",
+                    "sha256": hashlib.sha256(oc.read_bytes()).hexdigest(),
+                }],
+                "effect": None,
+            }), encoding="utf-8")
+            card = analyze_openclaw(oc, receipt)
+            self.assertEqual(card["action_chain"]["tool_call_count"], 1)
+            self.assertEqual(card["action_chain"]["actions"][0]["outcome_class"], "completed")
+
+
+class BindingAndInputGateTests(unittest.TestCase):
+    def test_unbound_claude_receipt_cannot_change_action_outcome(self):
+        rows = [{"type": "assistant", "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": "same", "name": "Write", "input": {},
+        }]}}]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            transcript = root / "fixture.jsonl"
+            receipt = root / "foreign.json"
+            write_jsonl(transcript, rows)
+            receipt.write_text(json.dumps({
+                "transcript_sha256": "f" * 64,
+                "permission_denials": [{"tool_use_id": "same", "tool_name": "Write"}],
+            }), encoding="utf-8")
+            card = analyze_claude_code(transcript, [receipt])
+        self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "missing_result")
+        self.assertEqual(card["permission_ledger"]["cli_permission_denial_count"], 0)
+        self.assertEqual(card["source"]["cli_result_unbound_count"], 1)
+
+    def test_dsh_live_response_echo_and_positive_limit_are_required(self):
+        class Response:
+            def __init__(self, payload, *, wrong=False):
+                self.payload = payload
+                self.wrong = wrong
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+            def read(self):
+                return json.dumps({
+                    "type": "server-response",
+                    "rpcId": "wrong" if self.wrong else self.payload["rpcId"],
+                    "result": {"ok": True, "value": {"events": []}},
+                }).encode()
+        class Opener:
+            def open(self, request, timeout):
+                return Response(json.loads(request.data), wrong=True)
+        with patch("harness_receipt.urllib.request.build_opener", return_value=Opener()):
+            with self.assertRaises(ValueError):
+                load_dsh_response_from_url("http://127.0.0.1:3082", "synthetic", 1)
+        for invalid in (0, -1, True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                load_dsh_response_from_url("http://127.0.0.1:3082", "synthetic", invalid)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_parser().parse_args(["dsh", "--url", "http://127.0.0.1:3082", "--max-messages", "0"])
+
+    def test_reconcile_workbuddy_rejects_negative_or_nonfinite_inputs_and_cards(self):
+        valid = {
+            "harness": "workbuddy",
+            "privacy": {"content_emitted": False},
+            "model_call_ledger": {
+                "call_count_lower_bound": 1,
+                "title_event_count": 0,
+                "aggregate_usage": {"total_tokens": 1},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "card.json"
+            for invalid_card_value in (-1, True, 1.5):
+                bad = json.loads(json.dumps(valid))
+                bad["model_call_ledger"]["call_count_lower_bound"] = invalid_card_value
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    reconcile_workbuddy_cards([path], 1, 1, 0.1)
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            for args in ((-1, 1, 0.1), (1, -1, 0.1), (1, 1, float("nan"))):
+                with self.assertRaises(ValueError):
+                    reconcile_workbuddy_cards([path], *args)
+
+    def test_openclaw_absent_effect_does_not_keep_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            transcript = root / "fixture.jsonl"
+            receipt = root / "receipt.json"
+            write_jsonl(transcript, [])
+            receipt.write_text(json.dumps({
+                "schema": "openclaw-probe-receipt-v1",
+                "transcript_files": [{
+                    "role": "visible_transcript",
+                    "sha256": hashlib.sha256(transcript.read_bytes()).hexdigest(),
+                }],
+                "effect": {"exists": False, "sha256": None, "bytes": 999},
+            }), encoding="utf-8")
+            card = analyze_openclaw(transcript, receipt)
+        self.assertEqual(card["effect_ledger"]["state"], "absent")
+        self.assertIsNone(card["effect_ledger"]["bytes"])
+
+    def test_handcrafted_invalid_envelopes_never_reconcile(self):
+        scope = {"subject": "s", "model": "m", "window_start": "a", "window_end": "b"}
+        base = make_envelope(
+            source_id="a", source_kind="synthetic", scope_key=scope_key_for(scope), scope=scope,
+            claim_kind="model_call_count", observed_value=1, unit="count", evidence_hash="a" * 64,
+            scope_binding_status="VERIFIED",
+        )
+        for field, value in (
+            ("schema", "wrong"),
+            ("observation_status", "CONTRADICTED"),
+            ("evidence_hash", "bad"),
+            ("scope_key", "f" * 64),
+        ):
+            malformed = dict(base, source_id="b", **{field: value})
+            result = reconcile_observations([base, malformed])
+            self.assertEqual(result["status"], "NOT_COMPARABLE")
+            self.assertEqual(result["reasons"], ["invalid_envelope"])
+        for status, value in (("INFERRED", -1), ("INFERRED", True), ("UNKNOWN", 1)):
+            with self.assertRaises(EvidenceError):
+                make_envelope(
+                    source_id="x", source_kind="synthetic", scope_key=scope_key_for(scope), scope=scope,
+                    claim_kind="token_total", observed_value=value, unit="tokens", evidence_hash="a" * 64,
+                    observation_status=status, usage_semantics="PER_CALL", scope_binding_status="VERIFIED",
+                )
+        with self.assertRaises(EvidenceError):
+            make_envelope(
+                source_id="x", source_kind="synthetic", scope_key=None,
+                scope=dict(scope, subject=float("nan")), claim_kind="x", observed_value=1,
+                unit="count", evidence_hash="a" * 64,
+            )
 
 
 if __name__ == "__main__":

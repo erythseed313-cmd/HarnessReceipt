@@ -1,5 +1,6 @@
 {
   "receipt_kind": "synthetic-content-free-cli-result",
+  "transcript_sha256": "c8ab34a23d17f25b83c3f219cb6a02acdcfb95177a0e812491b3d49d04523cf2",
   "is_error": false,
   "num_turns": 2,
   "terminal_reason": "completed",
@@ -15,4 +16,3 @@
   },
   "permission_denials": []
 }
-

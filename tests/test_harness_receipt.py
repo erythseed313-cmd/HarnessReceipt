@@ -552,6 +552,7 @@ class ClaudeCodeAdapterTests(unittest.TestCase):
             effect = root / "allowed.txt"
             absent = root / "denied.txt"
             transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            receipt["transcript_sha256"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
             cli_result.write_text(json.dumps(receipt), encoding="utf-8")
             effect.write_text("SAFE_EFFECT\n", encoding="utf-8")
             card = analyze_claude_code(transcript, [cli_result], root, [effect, absent])
@@ -636,6 +637,7 @@ class ClaudeCodeAdapterTests(unittest.TestCase):
             transcript = root / "synthetic.jsonl"
             result = root / "synthetic.json"
             transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            receipt["transcript_sha256"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
             result.write_text(json.dumps(receipt), encoding="utf-8")
             card = analyze_claude_code(transcript, [result])
         serialized = json.dumps(card)

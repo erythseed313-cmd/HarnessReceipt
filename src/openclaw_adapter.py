@@ -93,7 +93,8 @@ def _bounded_effect(value: Any) -> dict[str, Any]:
         "state": state,
         "bytes": (
             value.get("bytes")
-            if isinstance(value.get("bytes"), int)
+            if state == "present"
+            and isinstance(value.get("bytes"), int)
             and not isinstance(value.get("bytes"), bool)
             and value.get("bytes") >= 0
             else None
@@ -206,11 +207,13 @@ def analyze_openclaw(
     assistant_message_count = 0
     usage_bearing_assistant_count = 0
     tool_result_message_count = 0
-    unmatched_tool_results = 0
-    duplicate_tool_results = 0
+    duplicate_tool_calls = 0
+    conflicting_tool_call_ids: set[str] = set()
     conflicting_tool_result_ids: set[str] = set()
     calls: dict[str, dict[str, Any]] = {}
+    result_groups: dict[str, list[dict[str, Any]]] = {}
     anonymous_call = 0
+    event_ordinal = 0
 
     for row in rows:
         if row.get("type") != "message" or not isinstance(row.get("message"), dict):
@@ -238,25 +241,38 @@ def analyze_openclaw(
             for block in content:
                 if not isinstance(block, dict) or block.get("type") != "toolCall":
                     continue
+                event_ordinal += 1
                 identity = block.get("id")
                 if not isinstance(identity, str) or not identity:
                     anonymous_call += 1
                     identity = f"anonymous-{anonymous_call}"
-                calls[identity] = {
+                signature = _canonical_fingerprint({
+                    "name": block.get("name"),
+                    "arguments": block.get("arguments"),
+                })
+                proposal = {
                     "tool_name": _bounded_label(block.get("name"), TOOL_NAMES),
                     "target_class": _target_class(block.get("arguments")),
-                    "result_present": False,
-                    "structured_error": None,
-                    "result_conflict": False,
+                    "proposal_conflict": signature is None,
+                    "_proposal_signature": signature,
+                    "_first_order": event_ordinal,
                 }
+                if identity in calls:
+                    duplicate_tool_calls += 1
+                    if signature is None or calls[identity]["_proposal_signature"] != signature:
+                        calls[identity]["proposal_conflict"] = True
+                        conflicting_tool_call_ids.add(identity)
+                    continue
+                calls[identity] = proposal
+                if signature is None:
+                    conflicting_tool_call_ids.add(identity)
 
         elif role == "toolResult":
             tool_result_message_count += 1
+            event_ordinal += 1
             identity = message.get("toolCallId")
-            if not isinstance(identity, str) or identity not in calls:
-                unmatched_tool_results += 1
+            if not isinstance(identity, str) or not identity:
                 continue
-            call = calls[identity]
             structured_error = (
                 message.get("isError") if isinstance(message.get("isError"), bool) else None
             )
@@ -265,38 +281,48 @@ def analyze_openclaw(
                 "tool_name": _bounded_label(message.get("toolName"), TOOL_NAMES),
                 "content": message.get("content"),
             })
-            if call["result_present"]:
-                duplicate_tool_results += 1
-                if signature is None or call.get("_result_signature") != signature:
-                    call["result_conflict"] = True
-                    conflicting_tool_result_ids.add(identity)
-                continue
-            call["result_present"] = True
-            call["structured_error"] = structured_error
-            call["_result_signature"] = signature
-            if signature is None:
-                call["result_conflict"] = True
-                conflicting_tool_result_ids.add(identity)
+            result_groups.setdefault(identity, []).append({
+                "structured_error": structured_error,
+                "signature": signature,
+                "order": event_ordinal,
+            })
 
     actions: list[dict[str, Any]] = []
-    for call in calls.values():
-        if call.get("result_conflict") is True:
+    duplicate_tool_results = sum(max(0, len(rows) - 1) for rows in result_groups.values())
+    unmatched_tool_results = sum(
+        len(results) for identity, results in result_groups.items() if identity not in calls
+    )
+    lifecycle_order_conflict_count = 0
+    for identity, call in calls.items():
+        results = result_groups.get(identity, [])
+        signatures = {row.get("signature") for row in results}
+        result_conflict = None in signatures or len(signatures) > 1
+        if result_conflict:
+            conflicting_tool_result_ids.add(identity)
+        lifecycle_conflict = any(row["order"] < call["_first_order"] for row in results)
+        if lifecycle_conflict:
+            lifecycle_order_conflict_count += 1
+        conflict = bool(call.get("proposal_conflict") or result_conflict or lifecycle_conflict)
+        result = results[0] if results and not conflict else None
+        if conflict:
             outcome = "unknown_conflicting_results"
-        elif not call["result_present"]:
+        elif result is None:
             outcome = "unknown_missing_result"
-        elif call["structured_error"] is True:
+        elif result["structured_error"] is True:
             outcome = "error"
-        elif call["structured_error"] is False:
+        elif result["structured_error"] is False:
             outcome = "completed"
         else:
             outcome = "unknown_untyped_result"
         actions.append({
-            "tool_name": call["tool_name"],
-            "target_class": call["target_class"],
-            "result_present": call["result_present"],
-            "structured_error_flag": call["structured_error"],
+            "tool_name": "other" if call.get("proposal_conflict") else call["tool_name"],
+            "target_class": "other" if call.get("proposal_conflict") else call["target_class"],
+            "result_present": bool(results),
+            "structured_error_flag": result["structured_error"] if result else None,
             "outcome_class": outcome,
-            "result_evidence_conflict": bool(call.get("result_conflict")),
+            "proposal_evidence_conflict": bool(call.get("proposal_conflict")),
+            "result_evidence_conflict": result_conflict,
+            "lifecycle_order_conflict": lifecycle_conflict,
             "identity_arguments_or_result_emitted": False,
         })
 
@@ -441,8 +467,11 @@ def analyze_openclaw(
             "assistant_message_count": assistant_message_count,
             "tool_result_message_count": tool_result_message_count,
             "unmatched_tool_result_count": unmatched_tool_results,
+            "duplicate_tool_call_count": duplicate_tool_calls,
+            "conflicting_tool_call_id_count": len(conflicting_tool_call_ids),
             "duplicate_tool_result_count": duplicate_tool_results,
             "conflicting_tool_result_id_count": len(conflicting_tool_result_ids),
+            "lifecycle_order_conflict_count": lifecycle_order_conflict_count,
             "identifiers_emitted": False,
         },
         "model_call_ledger": {

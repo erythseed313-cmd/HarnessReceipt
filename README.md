@@ -67,9 +67,9 @@ python3 src/harness_receipt.py claude-code \
   --output /tmp/claude-code.card.json
 ```
 
-Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. Plan-mode self-restraint is not called a permission denial unless a tool attempt and denial receipt are both observed.
+Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. An optional CLI receipt affects turns, cost, model usage, or permission outcomes only when its `transcript_sha256` binds it to the analyzed transcript. Plan-mode self-restraint is not called a permission denial unless a tool attempt and a bound denial receipt are both observed.
 
-Across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw, byte-equivalent duplicate terminal/result evidence is tolerated. If the same action identifier carries different result evidence, the action stays `unknown_conflicting_results`; HarnessReceipt does not choose the more convenient row.
+Across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw, byte-equivalent duplicate proposals and terminal/result evidence are tolerated. Conflicting proposals, conflicting results, or a result observed before its proposal keep the action `unknown_conflicting_results`; HarnessReceipt does not choose the more convenient row or reuse one result for multiple conflicting actions.
 
 ## Codex CLI and OpenClaw
 
@@ -98,7 +98,7 @@ Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandb
 - Missing, ambiguous, conflicting, or unsupported evidence stays unknown.
 - Negative, fractional, boolean, or non-finite token counts are not promoted into usage totals.
 - Cards never intentionally emit prompt text, tool input/output bodies, absolute paths, credential values, file names, or session/request identifiers.
-- The low-level `evidence_core` builders accept already bounded, content-free values; callers using them directly are responsible for applying the same projection before construction.
+- The low-level `evidence_core` builders validate envelope structure, scope binding, hashes, status vocabularies, RFC 8259 values, and numeric evidence invariants. They still accept already bounded, content-free labels rather than redacting arbitrary source content; direct callers remain responsible for that projection.
 
 See [PRIVACY.md](PRIVACY.md) for the privacy model and [ROADMAP.md](ROADMAP.md) for the deliberately narrow next steps.
 

@@ -3,8 +3,10 @@
     "chains": [
       {
         "input_bytes": 76,
+        "lifecycle_order_conflict": false,
         "outcome_class": "completed",
         "permission_denial_receipt": false,
+        "proposal_evidence_conflict": false,
         "result_evidence_conflict": false,
         "result_present": true,
         "target_class": "inside_workspace",
@@ -12,6 +14,7 @@
         "tool_use_id_sha256": "c8ec09b60d383b234167f79c956efabafce99604eaf83abeef20cab44b04fbc4"
       }
     ],
+    "lifecycle_order_conflict_count": 0,
     "outcome_counts": {
       "completed": 1
     },
@@ -73,6 +76,7 @@
     "cli_error_receipt_count": 0,
     "cli_permission_denial_count": 0,
     "denied_tool_counts": {},
+    "permission_denials_require_transcript_binding": true,
     "terminal_reason_counts": {
       "completed": 1
     }
@@ -92,8 +96,10 @@
       "other": 1
     },
     "cli_result_sha256": [
-      "e60c049af11a742e845c6a97a183ca4b610b08fdc2a3aaf9cbbbb0a371cb2427"
+      "a700510118f5a990b1ce313f014078b0a793267846b59d200b97a24ef3774035"
     ],
+    "cli_result_transcript_bound_count": 1,
+    "cli_result_unbound_count": 0,
     "invalid_jsonl_count": 0,
     "record_count": 6,
     "transcript_file_name_emitted": false,
@@ -102,9 +108,11 @@
   "visible_ledger": {
     "assistant_jsonl_row_count": 3,
     "conflicting_tool_result_id_count": 0,
+    "conflicting_tool_use_id_count": 0,
     "distinct_assistant_message_count": 2,
     "duplicate_assistant_rows": 1,
     "duplicate_tool_result_row_count": 0,
+    "duplicate_tool_use_row_count": 0,
     "duplicate_usage_conflicts": 0,
     "tool_result_message_row_count": 1,
     "user_prompt_count": 1

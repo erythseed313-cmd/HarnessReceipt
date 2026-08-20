@@ -205,7 +205,7 @@ class UsageSemanticsTests(unittest.TestCase):
                 malformed = dict(valid, source_id="b", observed_value=invalid)
                 result = reconcile_observations([valid, malformed])
                 self.assertEqual(result["status"], "NOT_COMPARABLE")
-                self.assertEqual(result["reasons"], ["invalid_token_total"])
+                self.assertEqual(result["reasons"], ["invalid_envelope"])
 
     def test_invalid_hash_is_rejected(self):
         with self.assertRaises(EvidenceError):

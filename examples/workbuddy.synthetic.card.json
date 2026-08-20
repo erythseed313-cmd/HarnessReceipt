@@ -3,7 +3,9 @@
     "chains": [
       {
         "argument_chars": 70,
+        "lifecycle_order_conflict": false,
         "outcome_class": "completed",
+        "proposal_evidence_conflict": false,
         "result_chars": 33,
         "result_evidence_conflict": false,
         "result_present": true,
@@ -12,8 +14,11 @@
         "tool": "file_write"
       }
     ],
+    "conflicting_call_id_count": 0,
     "conflicting_result_id_count": 0,
+    "duplicate_call_count": 0,
     "duplicate_result_count": 0,
+    "lifecycle_order_conflict_count": 0,
     "tool_call_count": 1,
     "tool_counts": {
       "file_write": 1

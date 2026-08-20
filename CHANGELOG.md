@@ -2,11 +2,13 @@
 
 ## 0.1.0-alpha.2 - 2026-08-20
 
-- Made duplicate terminal and tool-result handling fail closed across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw: equivalent duplicates are tolerated, while conflicting evidence stays unknown.
-- Rejected negative, fractional, boolean, and non-finite usage values instead of truncating or aggregating them; negative OpenClaw effect byte counts now remain unknown.
-- Removed the last active `harness-scope-readonly` request identifier from the DSH live-read path.
+- Made duplicate action handling fail closed across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw: equivalent proposals and results are deduplicated, while conflicting proposals, conflicting results, and result-before-proposal lifecycles stay unknown.
+- Rejected negative, fractional, boolean, and non-finite usage and reconciliation values instead of truncating or aggregating them; OpenClaw effect bytes now remain unknown unless a present effect has a valid non-negative count.
+- Bound optional Claude Code CLI receipts to the analyzed transcript before accepting turns, cost, model usage, or permission-denial evidence.
+- Added full invariant validation before evidence-envelope reconciliation, preventing malformed status, schema, scope, hash, JSON, or numeric fields from being promoted.
+- Made DSH live reads use a fresh branded request identifier, require a matching response envelope, and reject non-positive history limits.
 - Reordered the adapter overview to lead with Claude Code, Codex CLI, and OpenClaw; no adapter support claim was added.
-- Added adversarial regression coverage for conflicting and equivalent duplicate results, invalid numeric evidence, and the renamed DSH request identifier.
+- Added adversarial regression coverage for conflicting and equivalent duplicate proposals/results, lifecycle inversion, unbound receipts, malformed evidence envelopes, and invalid numeric inputs.
 
 ## 0.1.0-alpha.1 - 2026-08-20
 

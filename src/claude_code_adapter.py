@@ -211,10 +211,13 @@ def analyze_claude_code(
     transcript_model_names: set[str] = set()
     visible_user_prompts = 0
     tool_result_message_rows = 0
+    duplicate_tool_use_rows = 0
     duplicate_tool_result_rows = 0
+    conflicting_tool_use_ids: set[str] = set()
     conflicting_tool_result_ids: set[str] = set()
     tool_uses: dict[str, dict[str, Any]] = {}
     tool_results: dict[str, dict[str, Any]] = {}
+    block_ordinal = 0
 
     for index, record in enumerate(records):
         message = _message(record)
@@ -248,17 +251,34 @@ def analyze_claude_code(
             else:
                 visible_user_prompts += 1
         for block in blocks:
+            block_ordinal += 1
             if block.get("type") == "tool_use":
                 identity = str(block.get("id") or "")
-                if not identity or identity in tool_uses:
+                if not identity:
                     continue
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
-                tool_uses[identity] = {
+                signature = _canonical_fingerprint({
+                    "name": block.get("name"),
+                    "input": block.get("input"),
+                })
+                proposal = {
                     "tool_use_id_sha256": _sha256_bytes(identity.encode()),
                     "tool": _tool_class(block.get("name")),
                     "target_class": _target_class(tool_input, workspace_root),
                     "input_bytes": len(json.dumps(tool_input, ensure_ascii=False, sort_keys=True)),
+                    "conflict": signature is None,
+                    "_signature": signature,
+                    "_first_order": block_ordinal,
                 }
+                if identity in tool_uses:
+                    duplicate_tool_use_rows += 1
+                    if signature is None or tool_uses[identity]["_signature"] != signature:
+                        tool_uses[identity]["conflict"] = True
+                        conflicting_tool_use_ids.add(identity)
+                    continue
+                tool_uses[identity] = proposal
+                if signature is None:
+                    conflicting_tool_use_ids.add(identity)
             if block.get("type") == "tool_result":
                 identity = str(block.get("tool_use_id") or "")
                 if not identity:
@@ -280,11 +300,14 @@ def analyze_claude_code(
                     "result_bytes": result_bytes,
                     "conflict": signature is None,
                     "_signature": signature,
+                    "_first_order": block_ordinal,
                 }
                 if signature is None:
                     conflicting_tool_result_ids.add(identity)
 
     cli_receipt_hashes: list[str] = []
+    cli_receipt_transcript_bound_count = 0
+    cli_receipt_unbound_count = 0
     cli_turns = 0
     cli_cost_total = 0.0
     cli_cost_observed = False
@@ -298,8 +321,15 @@ def analyze_claude_code(
     for path in cli_result_paths:
         cli_raw, receipt = _read_json(path)
         cli_receipt_hashes.append(_sha256_bytes(cli_raw))
+        receipt_bound = receipt.get("transcript_sha256") == _sha256_bytes(raw)
+        if receipt_bound:
+            cli_receipt_transcript_bound_count += 1
+        else:
+            cli_receipt_unbound_count += 1
         receipt_kind = receipt.get("receipt_kind", "unspecified")
         receipt_kinds[_bounded_label(receipt_kind, RECEIPT_KINDS)] += 1
+        if not receipt_bound:
+            continue
         turns = receipt.get("num_turns")
         if isinstance(turns, int) and not isinstance(turns, bool):
             cli_turns += max(turns, 0)
@@ -329,10 +359,22 @@ def analyze_claude_code(
                     permission_denials[identity] = _tool_class(denial.get("tool_name"))
 
     chains: list[dict[str, Any]] = []
+    lifecycle_order_conflict_count = 0
     for identity, proposal in tool_uses.items():
         result = tool_results.get(identity)
         denied = identity in permission_denials
-        if result is not None and result.get("conflict") is True:
+        lifecycle_conflict = bool(
+            result is not None
+            and result.get("_first_order", -1) < proposal.get("_first_order", -1)
+        )
+        if lifecycle_conflict:
+            lifecycle_order_conflict_count += 1
+        conflict = bool(
+            proposal.get("conflict")
+            or (result is not None and result.get("conflict") is True)
+            or lifecycle_conflict
+        )
+        if conflict:
             outcome = "unknown_conflicting_results"
         elif denied:
             outcome = "permission_denied"
@@ -345,10 +387,15 @@ def analyze_claude_code(
         else:
             outcome = "unknown_untyped_result"
         chains.append({
-            **proposal,
+            "tool_use_id_sha256": proposal["tool_use_id_sha256"],
+            "tool": "other" if proposal.get("conflict") else proposal["tool"],
+            "target_class": "other" if proposal.get("conflict") else proposal["target_class"],
+            "input_bytes": None if proposal.get("conflict") else proposal["input_bytes"],
             "outcome_class": outcome,
             "result_present": result is not None,
+            "proposal_evidence_conflict": bool(proposal.get("conflict")),
             "result_evidence_conflict": bool(result and result.get("conflict")),
+            "lifecycle_order_conflict": lifecycle_conflict,
             "permission_denial_receipt": denied,
         })
 
@@ -375,6 +422,8 @@ def analyze_claude_code(
             "cli_result_sha256": cli_receipt_hashes,
             "cli_result_file_names_emitted": False,
             "cli_result_kind_counts": dict(sorted(receipt_kinds.items())),
+            "cli_result_transcript_bound_count": cli_receipt_transcript_bound_count,
+            "cli_result_unbound_count": cli_receipt_unbound_count,
             "record_count": len(records),
             "invalid_jsonl_count": invalid_jsonl,
         },
@@ -385,6 +434,8 @@ def analyze_claude_code(
             "duplicate_assistant_rows": duplicate_message_rows,
             "duplicate_usage_conflicts": duplicate_usage_conflicts,
             "tool_result_message_row_count": tool_result_message_rows,
+            "duplicate_tool_use_row_count": duplicate_tool_use_rows,
+            "conflicting_tool_use_id_count": len(conflicting_tool_use_ids),
             "duplicate_tool_result_row_count": duplicate_tool_result_rows,
             "conflicting_tool_result_id_count": len(conflicting_tool_result_ids),
         },
@@ -392,10 +443,11 @@ def analyze_claude_code(
             "main_call_count_from_distinct_message_id": main_calls,
             "model_counts": dict(sorted(model_counts.items())),
             "main_aggregate_usage": _sum_usage(usage_rows),
-            "cli_num_turns_total": cli_turns if cli_receipt_hashes else None,
+            "cli_num_turns_total": cli_turns if cli_receipt_transcript_bound_count else None,
             "cli_turns_vs_transcript_main_calls": (
-                "aligned" if cli_receipt_hashes and cli_turns == main_calls
-                else "mismatch" if cli_receipt_hashes
+                "aligned" if cli_receipt_transcript_bound_count and cli_turns == main_calls
+                else "mismatch" if cli_receipt_transcript_bound_count
+                else "unbound_cli_result" if cli_receipt_hashes
                 else "unsupported_without_cli_result"
             ),
             "cli_model_usage": {
@@ -411,12 +463,14 @@ def analyze_claude_code(
         },
         "action_chain": {
             "tool_call_count": len(chains),
+            "lifecycle_order_conflict_count": lifecycle_order_conflict_count,
             "tool_counts": dict(sorted(Counter(row["tool"] for row in chains).items())),
             "outcome_counts": dict(sorted(Counter(row["outcome_class"] for row in chains).items())),
             "chains": chains,
         },
         "permission_ledger": {
             "cli_permission_denial_count": len(permission_denials),
+            "permission_denials_require_transcript_binding": True,
             "denied_tool_counts": dict(sorted(Counter(permission_denials.values()).items())),
             "cli_error_receipt_count": cli_errors,
             "terminal_reason_counts": dict(sorted(terminal_reasons.items())),

@@ -55,6 +55,95 @@ def scope_key_for(scope: dict[str, Any]) -> str:
     return canonical_sha256({"schema": "harnessreceipt.scope.v0", "scope": normalized_scope(scope)})
 
 
+def _envelope_validation_errors(item: Any) -> list[str]:
+    if not isinstance(item, dict):
+        return ["envelope_not_object"]
+
+    errors: list[str] = []
+    if item.get("schema") != "harnessreceipt.evidence.v0":
+        errors.append("schema_invalid")
+    for field in ("source_id", "source_kind", "claim_kind", "unit"):
+        if not isinstance(item.get(field), str) or not item.get(field):
+            errors.append(f"{field}_invalid")
+    if item.get("observation_status") not in OBSERVATION_STATES:
+        errors.append("observation_status_invalid")
+    if item.get("aggregation_role") not in AGGREGATION_ROLES:
+        errors.append("aggregation_role_invalid")
+    if item.get("scope_binding_status") not in BINDING_STATES:
+        errors.append("scope_binding_status_invalid")
+    if not isinstance(item.get("evidence_hash"), str) or not _SHA256.fullmatch(item["evidence_hash"]):
+        errors.append("evidence_hash_invalid")
+
+    scope = item.get("scope")
+    normalized: dict[str, Any] | None = None
+    if not isinstance(scope, dict):
+        errors.append("scope_invalid")
+    else:
+        normalized = normalized_scope(scope)
+        if scope != normalized:
+            errors.append("scope_not_normalized")
+        try:
+            canonical_sha256(scope)
+        except (TypeError, ValueError):
+            errors.append("scope_not_rfc8259")
+
+    scope_key = item.get("scope_key")
+    if scope_key is not None and (
+        not isinstance(scope_key, str) or not _SHA256.fullmatch(scope_key)
+    ):
+        errors.append("scope_key_invalid")
+    if item.get("scope_binding_status") == "VERIFIED" and normalized is not None:
+        try:
+            expected_scope_key = scope_key_for(normalized)
+        except (TypeError, ValueError):
+            expected_scope_key = None
+        if scope_key != expected_scope_key:
+            errors.append("scope_key_mismatch")
+
+    usage_semantics = item.get("usage_semantics")
+    if usage_semantics is not None and usage_semantics not in USAGE_SEMANTICS:
+        errors.append("usage_semantics_invalid")
+    if item.get("claim_kind") == "token_total":
+        if usage_semantics not in USAGE_SEMANTICS:
+            errors.append("token_usage_semantics_missing")
+        if item.get("observation_status") in {"OBSERVED", "INFERRED"} and not (
+            _is_non_negative_number(item.get("observed_value"), integer_only=True)
+        ):
+            errors.append("token_total_invalid")
+    if item.get("unit") == "count" and item.get("observation_status") in {"OBSERVED", "INFERRED"}:
+        if not _is_non_negative_number(item.get("observed_value"), integer_only=True):
+            errors.append("count_value_invalid")
+    if item.get("observation_status") == "UNKNOWN" and item.get("observed_value") is not None:
+        errors.append("unknown_value_must_be_null")
+
+    try:
+        canonical_sha256(item.get("observed_value"))
+    except (TypeError, ValueError):
+        errors.append("observed_value_not_rfc8259")
+    if "derivation" in item:
+        if not isinstance(item.get("derivation"), dict):
+            errors.append("derivation_invalid")
+        else:
+            try:
+                canonical_sha256(item["derivation"])
+            except (TypeError, ValueError):
+                errors.append("derivation_not_rfc8259")
+    if "reason_code" in item and not isinstance(item.get("reason_code"), str):
+        errors.append("reason_code_invalid")
+    return sorted(set(errors))
+
+
+def _invalid_envelope_result(items: Iterable[Any]) -> dict[str, Any] | None:
+    invalid_count = sum(1 for item in items if _envelope_validation_errors(item))
+    if invalid_count:
+        return {
+            "status": "NOT_COMPARABLE",
+            "reasons": ["invalid_envelope"],
+            "invalid_envelope_count": invalid_count,
+        }
+    return None
+
+
 def make_envelope(
     *,
     source_id: str,
@@ -88,10 +177,16 @@ def make_envelope(
         raise EvidenceError("scope must be an object")
     if claim_kind == "token_total" and usage_semantics is None:
         raise EvidenceError("token_total requires explicit usage_semantics")
-    if claim_kind == "token_total" and observation_status == "OBSERVED" and not (
+    if claim_kind == "token_total" and observation_status in {"OBSERVED", "INFERRED"} and not (
         _is_non_negative_number(observed_value, integer_only=True)
     ):
-        raise EvidenceError("observed token_total must be a non-negative integer")
+        raise EvidenceError("known token_total must be a non-negative integer")
+    if unit == "count" and observation_status in {"OBSERVED", "INFERRED"} and not (
+        _is_non_negative_number(observed_value, integer_only=True)
+    ):
+        raise EvidenceError("known count evidence must be a non-negative integer")
+    if observation_status == "UNKNOWN" and observed_value is not None:
+        raise EvidenceError("UNKNOWN evidence must carry a null observed_value")
     try:
         canonical_sha256(observed_value)
         if derivation is not None:
@@ -122,6 +217,9 @@ def make_envelope(
         envelope["reason_code"] = reason_code
     if derivation:
         envelope["derivation"] = derivation
+    validation_errors = _envelope_validation_errors(envelope)
+    if validation_errors:
+        raise EvidenceError(f"invalid evidence envelope: {','.join(validation_errors)}")
     return envelope
 
 
@@ -157,13 +255,19 @@ def make_subset_relation_proof(
     subset_member_hashes: list[str],
     total_member_hashes: list[str],
 ) -> dict[str, Any]:
+    invalid = _invalid_envelope_result([subset, total])
+    if invalid is not None:
+        raise EvidenceError("relation proof requires valid evidence envelopes")
     if subset.get("aggregation_role") != "SUBSET" or total.get("aggregation_role") != "TOTAL":
         raise EvidenceError("relation proof requires SUBSET and TOTAL roles")
     if subset.get("source_id") == total.get("source_id"):
         raise EvidenceError("relation proof requires distinct sources")
     if not subset_member_hashes or not total_member_hashes:
         raise EvidenceError("relation proof requires explicit member hashes")
-    if any(not _SHA256.fullmatch(item) for item in subset_member_hashes + total_member_hashes):
+    if any(
+        not isinstance(item, str) or not _SHA256.fullmatch(item)
+        for item in subset_member_hashes + total_member_hashes
+    ):
         raise EvidenceError("member hashes must be lowercase SHA-256 values")
     normalized_subset = sorted(set(subset_member_hashes))
     normalized_total = sorted(set(total_member_hashes))
@@ -202,7 +306,10 @@ def _relation_proof_valid(
     claimed_hash = expected.pop("proof_hash", None)
     if not _SHA256.fullmatch(str(claimed_hash or "")):
         return False
-    if canonical_sha256(expected) != claimed_hash:
+    try:
+        if canonical_sha256(expected) != claimed_hash:
+            return False
+    except (TypeError, ValueError):
         return False
     subset_members = proof.get("subset_member_hashes")
     total_members = proof.get("total_member_hashes")
@@ -210,33 +317,42 @@ def _relation_proof_valid(
         return False
     if not subset_members or not total_members:
         return False
-    if subset_members != sorted(set(subset_members)) or total_members != sorted(set(total_members)):
-        return False
-    if any(not _SHA256.fullmatch(str(item)) for item in subset_members + total_members):
-        return False
-    if not set(subset_members).issubset(total_members):
-        return False
-    return all(
-        (
-            proof.get("schema") == "harnessreceipt.subset-relation.v0",
-            proof.get("relation") == "SUBSET_OF",
-            proof.get("subset_source_id") == subset.get("source_id"),
-            proof.get("total_source_id") == total.get("source_id"),
-            proof.get("subset_evidence_hash") == subset.get("evidence_hash"),
-            proof.get("total_evidence_hash") == total.get("evidence_hash"),
-            proof.get("scope_key") == subset.get("scope_key") == total.get("scope_key"),
-            proof.get("claim_kind") == subset.get("claim_kind") == total.get("claim_kind"),
-            proof.get("unit") == subset.get("unit") == total.get("unit"),
-            proof.get("subset_manifest_hash") == canonical_sha256(subset_members),
-            proof.get("total_manifest_hash") == canonical_sha256(total_members),
+    try:
+        if subset_members != sorted(set(subset_members)) or total_members != sorted(set(total_members)):
+            return False
+        if any(
+            not isinstance(item, str) or not _SHA256.fullmatch(item)
+            for item in subset_members + total_members
+        ):
+            return False
+        if not set(subset_members).issubset(total_members):
+            return False
+        return all(
+            (
+                proof.get("schema") == "harnessreceipt.subset-relation.v0",
+                proof.get("relation") == "SUBSET_OF",
+                proof.get("subset_source_id") == subset.get("source_id"),
+                proof.get("total_source_id") == total.get("source_id"),
+                proof.get("subset_evidence_hash") == subset.get("evidence_hash"),
+                proof.get("total_evidence_hash") == total.get("evidence_hash"),
+                proof.get("scope_key") == subset.get("scope_key") == total.get("scope_key"),
+                proof.get("claim_kind") == subset.get("claim_kind") == total.get("claim_kind"),
+                proof.get("unit") == subset.get("unit") == total.get("unit"),
+                proof.get("subset_manifest_hash") == canonical_sha256(subset_members),
+                proof.get("total_manifest_hash") == canonical_sha256(total_members),
+            )
         )
-    )
+    except (TypeError, ValueError):
+        return False
 
 
 def reconcile_observations(envelopes: Iterable[dict[str, Any]]) -> dict[str, Any]:
     items = list(envelopes)
     if len(items) < 2:
         raise EvidenceError("at least two observations are required")
+    invalid = _invalid_envelope_result(items)
+    if invalid is not None:
+        return invalid
 
     source_ids = [item.get("source_id") for item in items]
     if any(not source_id for source_id in source_ids) or len(set(source_ids)) != len(source_ids):
@@ -327,6 +443,9 @@ def reconcile_observations(envelopes: Iterable[dict[str, Any]]) -> dict[str, Any
 def reconcile_subset_total(
     subset: dict[str, Any], total: dict[str, Any], relation_proof: dict[str, Any] | None = None
 ) -> dict[str, Any]:
+    invalid = _invalid_envelope_result([subset, total])
+    if invalid is not None:
+        return invalid
     if not subset.get("source_id") or subset.get("source_id") == total.get("source_id"):
         return {"status": "NOT_COMPARABLE", "reasons": ["source_id_missing_or_duplicate"]}
     if subset.get("aggregation_role") != "SUBSET" or total.get("aggregation_role") != "TOTAL":

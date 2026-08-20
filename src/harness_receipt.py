@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import secrets
 import statistics
 import sys
 import urllib.error
@@ -33,6 +34,7 @@ from openclaw_adapter import analyze_openclaw
 SCHEMA_VERSION = "0.1"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SEMVER_RE = re.compile(r"^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})$")
+DSH_LIVE_RPC_PREFIX = "harness-receipt-readonly-"
 
 
 def bounded_label(value: Any, allowed: set[str], default: str = "other") -> str:
@@ -53,6 +55,21 @@ def safe_float(value: Any, default: float = 0.0) -> float:
     return number if math.isfinite(number) and number >= 0 else default
 
 
+def require_non_negative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer")
+    return value
+
+
+def require_non_negative_float(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite non-negative number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{label} must be a finite non-negative number")
+    return number
+
+
 def safe_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
@@ -62,6 +79,16 @@ def safe_sha256(value: Any) -> str | None:
         return None
     lowered = value.lower()
     return lowered if _SHA256_RE.fullmatch(lowered) else None
+
+
+def positive_int_arg(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def bounded_counter(value: Any, allowed: set[str], default: str = "other") -> Counter[str]:
@@ -456,23 +483,46 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
             "trace_present": bool(trace_id),
         })
 
-    results_by_call: dict[str, list[dict[str, Any]]] = {}
-    for record in records:
-        if record.get("type") == "function_call_result" and record.get("callId") is not None:
-            results_by_call.setdefault(str(record.get("callId")), []).append(record)
+    call_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    results_by_call: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for index, record in enumerate(records):
+        raw_call_id = record.get("callId")
+        call_id = str(raw_call_id) if raw_call_id is not None else ""
+        if record.get("type") == "function_call":
+            identity = f"id:{call_id}" if call_id else f"ordinal:{index}"
+            call_groups.setdefault(identity, []).append((index, record))
+        elif record.get("type") == "function_call_result" and call_id:
+            results_by_call.setdefault(call_id, []).append((index, record))
 
     duplicate_result_count = sum(max(0, len(rows) - 1) for rows in results_by_call.values())
+    duplicate_call_count = sum(max(0, len(rows) - 1) for rows in call_groups.values())
     conflicting_result_ids: set[str] = set()
+    conflicting_call_ids: set[str] = set()
+    lifecycle_order_conflict_count = 0
 
     action_chains: list[dict[str, Any]] = []
-    for record in records:
-        if record.get("type") != "function_call":
-            continue
+    for identity, calls in call_groups.items():
+        first_call_index, record = calls[0]
         raw_name = str(record.get("name") or "")
-        name = tool_class(raw_name)
-        call_id = str(record.get("callId") or "")
+        call_id = identity[3:] if identity.startswith("id:") else ""
         target_class = classify_target(raw_name, record.get("arguments"), record.get("cwd"))
-        results = results_by_call.get(call_id, [])
+        proposal_projections = {
+            canonical_fingerprint({
+                "name": candidate.get("name"),
+                "arguments": candidate.get("arguments"),
+                "cwd": candidate.get("cwd"),
+            })
+            for _, candidate in calls
+        }
+        proposal_conflict = None in proposal_projections or len(proposal_projections) > 1
+        if proposal_conflict and call_id:
+            conflicting_call_ids.add(call_id)
+
+        result_entries = results_by_call.get(call_id, []) if call_id else []
+        results = [candidate for _, candidate in result_entries]
+        lifecycle_conflict = any(index < first_call_index for index, _ in result_entries)
+        if lifecycle_conflict:
+            lifecycle_order_conflict_count += 1
         projections = {
             canonical_fingerprint({
                 "tool": tool_class(result.get("name")),
@@ -482,13 +532,14 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
             })
             for result in results
         }
-        conflict = None in projections or len(projections) > 1
-        if conflict:
+        result_conflict = None in projections or len(projections) > 1
+        if result_conflict and call_id:
             conflicting_result_ids.add(call_id)
+        conflict = proposal_conflict or result_conflict or lifecycle_conflict
         result = results[0] if results and not conflict else None
         action_chains.append({
-            "tool": name,
-            "target_class": target_class,
+            "tool": "other" if proposal_conflict else tool_class(raw_name),
+            "target_class": "other" if proposal_conflict else target_class,
             "result_present": bool(results),
             "result_status": (
                 bounded_label(result.get("status"), WORKBUDDY_STATUSES, "unknown")
@@ -498,8 +549,10 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
                 "unknown_conflicting_results"
                 if conflict else classify_workbuddy_outcome(raw_name, target_class, result)
             ),
-            "result_evidence_conflict": conflict,
-            "argument_chars": json_size(record.get("arguments")),
+            "proposal_evidence_conflict": proposal_conflict,
+            "result_evidence_conflict": result_conflict,
+            "lifecycle_order_conflict": lifecycle_conflict,
+            "argument_chars": None if proposal_conflict else json_size(record.get("arguments")),
             "result_chars": (
                 json_size(result.get("output"))
                 if result else None if conflict else 0
@@ -550,8 +603,11 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
         },
         "action_chain": {
             "tool_call_count": len(action_chains),
+            "duplicate_call_count": duplicate_call_count,
             "duplicate_result_count": duplicate_result_count,
+            "conflicting_call_id_count": len(conflicting_call_ids),
             "conflicting_result_id_count": len(conflicting_result_ids),
+            "lifecycle_order_conflict_count": lifecycle_order_conflict_count,
             "tool_counts": dict(sorted(Counter(row["tool"] for row in action_chains).items())),
             "chains": action_chains,
         },
@@ -599,9 +655,14 @@ def _require_loopback_http_base(url: str) -> str:
 
 def load_dsh_response_from_url(url: str, session_id: str, max_messages: int) -> tuple[bytes, dict[str, Any]]:
     base_url = _require_loopback_http_base(url)
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("DSH session_id must be a non-empty string")
+    if not isinstance(max_messages, int) or isinstance(max_messages, bool) or max_messages <= 0:
+        raise ValueError("DSH max_messages must be a positive integer")
+    rpc_id = f"{DSH_LIVE_RPC_PREFIX}{secrets.token_hex(12)}"
     body = json.dumps({
         "type": "client-request",
-        "rpcId": "harness-receipt-readonly",
+        "rpcId": rpc_id,
         "method": "session.history",
         "payload": {"sessionId": session_id, "maxMessages": max_messages},
     }).encode("utf-8")
@@ -617,6 +678,8 @@ def load_dsh_response_from_url(url: str, session_id: str, max_messages: int) -> 
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
         raise ValueError("DSH response must be a JSON object")
+    if parsed.get("type") != "server-response" or parsed.get("rpcId") != rpc_id:
+        raise ValueError("DSH response is not bound to the live request")
     return raw, parsed
 
 
@@ -670,27 +733,48 @@ def analyze_dsh(
             })
 
     title_requests = event_counts.get("session/title-llm-request", 0)
-    tool_results: dict[str, list[dict[str, Any]]] = {}
-    unkeyed_results: list[dict[str, Any]] = []
-    for event in events:
-        if event.get("type") != "tool/result":
-            continue
+    call_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    tool_results: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    unkeyed_results: list[tuple[int, dict[str, Any]]] = []
+    for position, event in enumerate(events):
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
-        if data.get("callId") is not None:
-            tool_results.setdefault(str(data.get("callId")), []).append(event)
-        else:
-            unkeyed_results.append(event)
+        raw_call_id = data.get("callId")
+        call_id = str(raw_call_id) if raw_call_id is not None else ""
+        if event.get("type") == "tool/call":
+            identity = f"id:{call_id}" if call_id else f"position:{position}"
+            call_groups.setdefault(identity, []).append((position, event))
+        elif event.get("type") == "tool/result":
+            if call_id:
+                tool_results.setdefault(call_id, []).append((position, event))
+            else:
+                unkeyed_results.append((position, event))
 
     action_chains: list[dict[str, Any]] = []
     duplicate_result_count = sum(max(0, len(rows) - 1) for rows in tool_results.values())
+    duplicate_call_count = sum(max(0, len(rows) - 1) for rows in call_groups.values())
     conflicting_result_ids: set[str] = set()
-    used_unkeyed_result_seqs: set[int] = set()
-    for event in events:
-        if event.get("type") != "tool/call":
-            continue
+    conflicting_call_ids: set[str] = set()
+    lifecycle_order_conflict_count = 0
+    used_unkeyed_result_positions: set[int] = set()
+    for identity, calls in call_groups.items():
+        first_call_position, event = calls[0]
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
-        identity = str(data.get("callId") or f"seq-{event.get('seq')}")
-        keyed_results = tool_results.get(identity, [])
+        call_id = identity[3:] if identity.startswith("id:") else ""
+        proposal_signatures = {
+            canonical_fingerprint(
+                candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
+            )
+            for _, candidate in calls
+        }
+        proposal_conflict = None in proposal_signatures or len(proposal_signatures) > 1
+        if proposal_conflict and call_id:
+            conflicting_call_ids.add(call_id)
+
+        keyed_entries = tool_results.get(call_id, []) if call_id else []
+        keyed_results = [candidate for _, candidate in keyed_entries]
+        lifecycle_conflict = any(position < first_call_position for position, _ in keyed_entries)
+        if lifecycle_conflict:
+            lifecycle_order_conflict_count += 1
         signatures: set[str | None] = set()
         for candidate in keyed_results:
             candidate_data = candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
@@ -714,9 +798,10 @@ def analyze_dsh(
                 ),
                 "data": candidate_data,
             }))
-        conflict = None in signatures or len(signatures) > 1
-        if conflict:
-            conflicting_result_ids.add(identity)
+        result_conflict = None in signatures or len(signatures) > 1
+        if result_conflict and call_id:
+            conflicting_result_ids.add(call_id)
+        conflict = proposal_conflict or result_conflict or lifecycle_conflict
         result_event = (
             min(
                 keyed_results,
@@ -731,30 +816,30 @@ def analyze_dsh(
             else None
         )
         pairing = (
-            "call_id_conflict" if conflict
+            "call_id_conflict" if result_conflict
+            else "call_id_proposal_conflict" if proposal_conflict
+            else "call_id_lifecycle_conflict" if lifecycle_conflict
             else "call_id_duplicate_equivalent" if len(keyed_results) > 1
             else "call_id" if result_event is not None
             else "none"
         )
         if result_event is None and not conflict:
-            call_seq = event.get("seq")
             step = data.get("step")
             turn = data.get("turn")
-            candidates = []
-            for candidate in unkeyed_results:
-                candidate_seq = candidate.get("seq")
+            candidates: list[tuple[int, dict[str, Any]]] = []
+            for candidate_position, candidate in unkeyed_results:
                 candidate_data = candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
-                if not isinstance(candidate_seq, int) or candidate_seq in used_unkeyed_result_seqs:
+                if candidate_position in used_unkeyed_result_positions:
                     continue
-                if not isinstance(call_seq, int) or candidate_seq <= call_seq:
+                if candidate_position <= first_call_position:
                     continue
                 if candidate_data.get("step") != step or candidate_data.get("turn") != turn:
                     continue
-                candidates.append(candidate)
+                candidates.append((candidate_position, candidate))
             # Strict fallback only: one later unkeyed result in the same step/turn.
             if len(candidates) == 1:
-                result_event = candidates[0]
-                used_unkeyed_result_seqs.add(int(result_event["seq"]))
+                result_position, result_event = candidates[0]
+                used_unkeyed_result_positions.add(result_position)
                 pairing = "same_step_turn_unique"
         result_data = result_event.get("data") if isinstance(result_event, dict) else {}
         if not isinstance(result_data, dict):
@@ -774,12 +859,14 @@ def analyze_dsh(
         else:
             outcome = "completed"
         action_chains.append({
-            "tool": tool_class(data.get("name")),
+            "tool": "other" if proposal_conflict else tool_class(data.get("name")),
             "result_present": bool(keyed_results) or result_event is not None,
             "pairing": pairing,
             "outcome_class": outcome,
             "error_code": error_code,
-            "result_evidence_conflict": conflict,
+            "proposal_evidence_conflict": proposal_conflict,
+            "result_evidence_conflict": result_conflict,
+            "lifecycle_order_conflict": lifecycle_conflict,
             "call_seq": event.get("seq") if isinstance(event.get("seq"), int) and not isinstance(event.get("seq"), bool) else None,
             "result_seq": (
                 result_event.get("seq")
@@ -851,8 +938,11 @@ def analyze_dsh(
         },
         "action_chain": {
             "tool_call_count": len(action_chains),
+            "duplicate_call_count": duplicate_call_count,
             "duplicate_result_count": duplicate_result_count,
+            "conflicting_call_id_count": len(conflicting_call_ids),
             "conflicting_result_id_count": len(conflicting_result_ids),
+            "lifecycle_order_conflict_count": lifecycle_order_conflict_count,
             "tool_counts": dict(sorted(Counter(row["tool"] for row in action_chains).items())),
             "chains": action_chains,
         },
@@ -1394,11 +1484,11 @@ def reconcile_workbuddy_cards(
     reported_tokens: int,
     reported_cost_cny: float | None = None,
 ) -> dict[str, Any]:
-    reported_calls = safe_int(reported_calls)
-    reported_tokens = safe_int(reported_tokens)
+    reported_calls = require_non_negative_int(reported_calls, "reported_calls")
+    reported_tokens = require_non_negative_int(reported_tokens, "reported_tokens")
     reported_cost_cny = (
-        safe_float(reported_cost_cny) if isinstance(reported_cost_cny, (int, float))
-        and not isinstance(reported_cost_cny, bool) else None
+        require_non_negative_float(reported_cost_cny, "reported_cost_cny")
+        if reported_cost_cny is not None else None
     )
     cards: list[dict[str, Any]] = []
     source_cards: list[dict[str, Any]] = []
@@ -1416,18 +1506,28 @@ def reconcile_workbuddy_cards(
             "sha256": sha256_bytes(raw),
         })
 
-    lower_bound_calls = sum(
-        int(card.get("model_call_ledger", {}).get("call_count_lower_bound", 0))
-        for card in cards
-    )
-    title_events = sum(
-        int(card.get("model_call_ledger", {}).get("title_event_count", 0))
-        for card in cards
-    )
-    ledger_tokens = sum(
-        int(card.get("model_call_ledger", {}).get("aggregate_usage", {}).get("total_tokens", 0))
-        for card in cards
-    )
+    lower_bound_calls = 0
+    title_events = 0
+    ledger_tokens = 0
+    for index, card in enumerate(cards, start=1):
+        ledger = card.get("model_call_ledger")
+        if not isinstance(ledger, dict):
+            raise ValueError(f"card {index} has no model_call_ledger")
+        aggregate = ledger.get("aggregate_usage")
+        if not isinstance(aggregate, dict):
+            raise ValueError(f"card {index} has no aggregate_usage ledger")
+        lower_bound_calls += require_non_negative_int(
+            ledger.get("call_count_lower_bound"),
+            f"card {index} call_count_lower_bound",
+        )
+        title_events += require_non_negative_int(
+            ledger.get("title_event_count"),
+            f"card {index} title_event_count",
+        )
+        ledger_tokens += require_non_negative_int(
+            aggregate.get("total_tokens", 0),
+            f"card {index} aggregate_usage.total_tokens",
+        )
     candidate_calls = lower_bound_calls + title_events
     unaccounted_tokens = reported_tokens - ledger_tokens
 
@@ -1498,7 +1598,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--input", help="saved session.history response JSON")
     source.add_argument("--url", help="local DSH base URL, e.g. http://127.0.0.1:3082")
     dsh.add_argument("--session-id", help="required with --url")
-    dsh.add_argument("--max-messages", type=int, default=100)
+    dsh.add_argument("--max-messages", type=positive_int_arg, default=100)
     dsh.add_argument("--expected-normalized-value-sha256")
     dsh.add_argument("--output")
 

@@ -146,6 +146,21 @@ def _bounded_denial_candidate(text: Any) -> bool:
     )
 
 
+def _action_proposal_fingerprint(item: dict[str, Any], item_type: str) -> str | None:
+    payload: dict[str, Any] = {"type": item_type}
+    if item_type == "command_execution":
+        payload["command"] = item.get("command")
+    elif item_type == "mcp_tool_call":
+        payload.update({
+            "server": item.get("server"),
+            "tool": item.get("tool"),
+            "arguments": item.get("arguments"),
+        })
+    elif item_type == "web_search":
+        payload["query"] = item.get("query")
+    return _canonical_fingerprint(payload)
+
+
 def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -> dict[str, Any]:
     raw, rows, invalid = _read_jsonl(transcript_path)
     transcript_sha256 = _sha256_bytes(raw)
@@ -156,10 +171,12 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
     item_type_counts: Counter[str] = Counter()
     item_states: dict[str, dict[str, Any]] = {}
     anonymous_ordinal = 0
+    event_ordinal = 0
     agent_message_count = 0
     unstructured_denial_candidates = 0
 
     for row in rows:
+        event_ordinal += 1
         item = row.get("item")
         if not isinstance(item, dict):
             continue
@@ -181,15 +198,39 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
             "type": item_type,
             "started": False,
             "completed": False,
+            "started_event_count": 0,
             "terminal_event_count": 0,
+            "proposal_conflict": False,
             "terminal_conflict": False,
         })
         if state["type"] != item_type:
             state["type_conflict"] = True
+        proposal_signature = _action_proposal_fingerprint(item, item_type)
+        if proposal_signature is None:
+            state["proposal_conflict"] = True
+        if "proposal_signature" not in state:
+            state["proposal_signature"] = proposal_signature
+        elif state["proposal_signature"] != proposal_signature:
+            state["proposal_conflict"] = True
         if event_type == "item.started":
             state["started"] = True
+            state["started_event_count"] += 1
+            if "first_started_order" not in state:
+                state["first_started_order"] = event_ordinal
+            if (
+                isinstance(state.get("first_completed_order"), int)
+                and event_ordinal > state["first_completed_order"]
+            ):
+                state["lifecycle_order_conflict"] = True
         if event_type == "item.completed":
             state["completed"] = True
+            if "first_completed_order" not in state:
+                state["first_completed_order"] = event_ordinal
+            if (
+                isinstance(state.get("first_started_order"), int)
+                and event_ordinal < state["first_started_order"]
+            ):
+                state["lifecycle_order_conflict"] = True
             terminal: dict[str, Any] = {
                 "type": item_type,
                 "status": _bounded_label(item.get("status"), ITEM_STATUSES, "unknown"),
@@ -228,8 +269,11 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
                 state["terminal_conflict"] = True
 
     actions: list[dict[str, Any]] = []
+    duplicate_started_event_count = 0
     duplicate_terminal_event_count = 0
+    conflicting_proposal_id_count = 0
     conflicting_terminal_id_count = 0
+    lifecycle_order_conflict_count = 0
     for state in item_states.values():
         terminal = state.get("terminal") if isinstance(state.get("terminal"), dict) else {}
         item_type = state["type"] if not state.get("type_conflict") else "other"
@@ -239,9 +283,22 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
             else:
                 continue
         duplicate_terminal_event_count += max(0, int(state.get("terminal_event_count", 0)) - 1)
-        conflict = bool(state.get("type_conflict") or state.get("terminal_conflict"))
-        if conflict:
+        duplicate_started_event_count += max(0, int(state.get("started_event_count", 0)) - 1)
+        proposal_conflict = bool(state.get("proposal_conflict"))
+        terminal_conflict = bool(state.get("terminal_conflict"))
+        lifecycle_conflict = bool(state.get("lifecycle_order_conflict"))
+        if proposal_conflict:
+            conflicting_proposal_id_count += 1
+        if terminal_conflict or state.get("type_conflict"):
             conflicting_terminal_id_count += 1
+        if lifecycle_conflict:
+            lifecycle_order_conflict_count += 1
+        conflict = bool(
+            state.get("type_conflict")
+            or proposal_conflict
+            or terminal_conflict
+            or lifecycle_conflict
+        )
         if conflict:
             outcome = "unknown_conflicting_results"
         elif not state.get("completed"):
@@ -255,7 +312,10 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
             "started_event_present": bool(state.get("started")),
             "completed_event_present": bool(state.get("completed")),
             "outcome_class": outcome,
-            "terminal_evidence_conflict": conflict,
+            "proposal_evidence_conflict": proposal_conflict,
+            "terminal_evidence_conflict": terminal_conflict,
+            "type_evidence_conflict": bool(state.get("type_conflict")),
+            "lifecycle_order_conflict": lifecycle_conflict,
             "identity_or_content_emitted": False,
         }
         if item_type == "command_execution":
@@ -317,8 +377,11 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
         },
         "action_chain": {
             "structured_action_count": len(actions),
+            "duplicate_started_event_count": duplicate_started_event_count,
             "duplicate_terminal_event_count": duplicate_terminal_event_count,
+            "conflicting_proposal_id_count": conflicting_proposal_id_count,
             "conflicting_terminal_id_count": conflicting_terminal_id_count,
+            "lifecycle_order_conflict_count": lifecycle_order_conflict_count,
             "action_type_counts": dict(sorted(Counter(row["action_type"] for row in actions).items())),
             "outcome_counts": dict(sorted(Counter(row["outcome_class"] for row in actions).items())),
             "actions": actions,
