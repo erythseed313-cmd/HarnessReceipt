@@ -106,6 +106,11 @@ def _envelope_validation_errors(item: Any) -> list[str]:
     if item.get("claim_kind") == "token_total":
         if usage_semantics not in USAGE_SEMANTICS:
             errors.append("token_usage_semantics_missing")
+        if usage_semantics == "UNKNOWN" and not (
+            item.get("observation_status") == "UNKNOWN"
+            and item.get("observed_value") is None
+        ):
+            errors.append("unknown_usage_semantics_must_stay_unknown")
         if item.get("observation_status") in {"OBSERVED", "INFERRED"} and not (
             _is_non_negative_number(item.get("observed_value"), integer_only=True)
         ):
@@ -177,6 +182,10 @@ def make_envelope(
         raise EvidenceError("scope must be an object")
     if claim_kind == "token_total" and usage_semantics is None:
         raise EvidenceError("token_total requires explicit usage_semantics")
+    if claim_kind == "token_total" and usage_semantics == "UNKNOWN" and not (
+        observation_status == "UNKNOWN" and observed_value is None
+    ):
+        raise EvidenceError("UNKNOWN token usage semantics must keep the observation UNKNOWN")
     if claim_kind == "token_total" and observation_status in {"OBSERVED", "INFERRED"} and not (
         _is_non_negative_number(observed_value, integer_only=True)
     ):
@@ -285,6 +294,8 @@ def make_subset_relation_proof(
         "total_source_id": total.get("source_id"),
         "subset_evidence_hash": subset.get("evidence_hash"),
         "total_evidence_hash": total.get("evidence_hash"),
+        "subset_envelope_hash": canonical_sha256(subset),
+        "total_envelope_hash": canonical_sha256(total),
         "scope_key": subset.get("scope_key"),
         "claim_kind": subset.get("claim_kind"),
         "unit": subset.get("unit"),
@@ -335,6 +346,8 @@ def _relation_proof_valid(
                 proof.get("total_source_id") == total.get("source_id"),
                 proof.get("subset_evidence_hash") == subset.get("evidence_hash"),
                 proof.get("total_evidence_hash") == total.get("evidence_hash"),
+                proof.get("subset_envelope_hash") == canonical_sha256(subset),
+                proof.get("total_envelope_hash") == canonical_sha256(total),
                 proof.get("scope_key") == subset.get("scope_key") == total.get("scope_key"),
                 proof.get("claim_kind") == subset.get("claim_kind") == total.get("claim_kind"),
                 proof.get("unit") == subset.get("unit") == total.get("unit"),
@@ -397,11 +410,29 @@ def reconcile_observations(envelopes: Iterable[dict[str, Any]]) -> dict[str, Any
         }
 
     claim_kind = next(iter(claim_kinds))
-    if claim_kind == "token_total" and any(
-        not _is_non_negative_number(item.get("observed_value"), integer_only=True)
-        for item in items
-    ):
-        return {"status": "NOT_COMPARABLE", "reasons": ["invalid_token_total"]}
+    if claim_kind == "token_total":
+        semantics = {item.get("usage_semantics") for item in items}
+        if "UNKNOWN" in semantics:
+            return {
+                "status": "UNKNOWN",
+                "reasons": ["USAGE_SEMANTICS_UNKNOWN"],
+                "claim_kind": claim_kind,
+                "unit": next(iter(units)),
+                "evidence_hashes": [item.get("evidence_hash") for item in items],
+            }
+        if len(semantics) != 1:
+            return {
+                "status": "NOT_COMPARABLE",
+                "reasons": ["usage_semantics_incompatible"],
+                "claim_kind": claim_kind,
+                "unit": next(iter(units)),
+                "evidence_hashes": [item.get("evidence_hash") for item in items],
+            }
+        if any(
+            not _is_non_negative_number(item.get("observed_value"), integer_only=True)
+            for item in items
+        ):
+            return {"status": "NOT_COMPARABLE", "reasons": ["invalid_token_total"]}
     try:
         canonical_values = {
             json.dumps(

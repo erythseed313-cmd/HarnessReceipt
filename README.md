@@ -36,9 +36,10 @@ Those layers are related, but they are not interchangeable. HarnessReceipt keeps
 - Pi content-free observations
 - DeepSeek Harness session history
 - WorkBuddy JSONL
-- a small predeclared assertion bridge
 
 Adapter support means “the recorded fields can be interpreted within documented limits.” It does not certify the underlying harness.
+
+A small predeclared assertion bridge is also included for comparing one bounded claim with one bounded fact; it is not an eighth harness adapter.
 
 ## Quick start
 
@@ -67,11 +68,13 @@ python3 src/harness_receipt.py claude-code \
   --output /tmp/claude-code.card.json
 ```
 
-Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. An optional CLI receipt affects turns, cost, model usage, or permission outcomes only when its `transcript_sha256` binds it to the analyzed transcript. Plan-mode self-restraint is not called a permission denial unless a tool attempt and a bound denial receipt are both observed.
+Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. An optional CLI receipt affects turns, cost, model usage, or permission outcomes only when its `transcript_sha256` binds it to the analyzed transcript. Exact or semantically equivalent copies of one bound receipt count once; conflicting bound receipts contribute no aggregate fact. Plan-mode self-restraint is not called a permission denial unless a tool attempt and a bound denial receipt are both observed.
 
 Across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw, byte-equivalent duplicate proposals and terminal/result evidence are tolerated. Conflicting proposals, conflicting results, or a result observed before its proposal keep the action `unknown_conflicting_results`; HarnessReceipt does not choose the more convenient row or reuse one result for multiple conflicting actions.
 
 ## Codex CLI and OpenClaw
+
+The following commands are templates. Replace the uppercase placeholder file names with your own synthetic, content-free observations and receipts.
 
 ```bash
 python3 src/harness_receipt.py codex-cli \

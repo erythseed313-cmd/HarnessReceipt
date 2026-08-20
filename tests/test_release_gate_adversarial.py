@@ -493,9 +493,10 @@ class ProposalAndLifecycleGateTests(unittest.TestCase):
             self.assertEqual(card["action_chain"]["tool_call_count"], 1)
             self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "completed")
 
-            dsh_call = {"event": {"type": "tool/call", "data": {"callId": "same", "name": "Bash"}}}
-            dsh_result = {"event": {"type": "tool/result", "data": {"callId": "same"}}}
-            response = {"result": {"ok": True, "value": {"events": [dsh_call, dsh_call, dsh_result]}}}
+            dsh_call_a = {"event": {"type": "tool/call", "seq": 1, "data": {"callId": "same", "name": "Bash"}}}
+            dsh_call_b = {"event": {"type": "tool/call", "seq": 2, "data": {"callId": "same", "name": "Bash"}}}
+            dsh_result = {"event": {"type": "tool/result", "seq": 3, "data": {"callId": "same"}}}
+            response = {"result": {"ok": True, "value": {"events": [dsh_call_a, dsh_call_b, dsh_result]}}}
             card = analyze_dsh(json.dumps(response).encode(), response, "fixture")
             self.assertEqual(card["action_chain"]["tool_call_count"], 1)
             self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "completed")
@@ -545,6 +546,119 @@ class ProposalAndLifecycleGateTests(unittest.TestCase):
             self.assertEqual(card["action_chain"]["tool_call_count"], 1)
             self.assertEqual(card["action_chain"]["actions"][0]["outcome_class"], "completed")
 
+    def test_cross_bound_tool_identity_conflicts_stay_unknown(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wb = root / "wb.jsonl"
+            write_jsonl(wb, [
+                {"type": "function_call", "callId": "same", "name": "Write", "arguments": {}},
+                {"type": "function_call_result", "callId": "same", "name": "Bash", "status": "completed"},
+            ])
+            wb_card = analyze_workbuddy(wb)
+            self.assertEqual(
+                wb_card["action_chain"]["chains"][0]["outcome_class"],
+                "unknown_conflicting_results",
+            )
+            self.assertTrue(wb_card["action_chain"]["chains"][0]["tool_identity_conflict"])
+
+            oc = root / "oc.jsonl"
+            write_jsonl(oc, [
+                {"type": "message", "message": {"role": "assistant", "content": [
+                    {"type": "toolCall", "id": "same", "name": "write", "arguments": {}},
+                ]}},
+                {"type": "message", "message": {
+                    "role": "toolResult", "toolCallId": "same", "toolName": "exec",
+                    "isError": False,
+                }},
+            ])
+            receipt = root / "oc-receipt.json"
+            receipt.write_text(json.dumps({
+                "schema": "openclaw-probe-receipt-v1",
+                "transcript_files": [{
+                    "role": "visible_transcript",
+                    "sha256": hashlib.sha256(oc.read_bytes()).hexdigest(),
+                }],
+                "effect": None,
+            }), encoding="utf-8")
+            oc_card = analyze_openclaw(oc, receipt)
+            self.assertEqual(
+                oc_card["action_chain"]["actions"][0]["outcome_class"],
+                "unknown_conflicting_results",
+            )
+            self.assertTrue(oc_card["action_chain"]["actions"][0]["tool_identity_conflict"])
+
+    def test_codex_file_change_proposal_payload_is_bound(self):
+        rows = [
+            {"type": "item.started", "item": {
+                "id": "same", "type": "file_change",
+                "changes": [{"path": "synthetic-a", "kind": "add"}],
+            }},
+            {"type": "item.started", "item": {
+                "id": "same", "type": "file_change",
+                "changes": [{"path": "synthetic-b", "kind": "delete"}],
+            }},
+            {"type": "item.completed", "item": {
+                "id": "same", "type": "file_change", "status": "completed",
+                "changes": [{"path": "synthetic-b", "kind": "delete"}],
+            }},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "codex.jsonl"
+            write_jsonl(path, rows)
+            card = analyze_codex_cli(path)
+        action = card["action_chain"]["actions"][0]
+        self.assertEqual(action["outcome_class"], "unknown_conflicting_results")
+        self.assertTrue(action["proposal_evidence_conflict"])
+
+    def test_dsh_seq_and_result_shapes_fail_closed(self):
+        fixtures = (
+            [
+                {"event": {"type": "tool/call", "seq": 10, "data": {"callId": "same", "name": "Bash"}}},
+                {"event": {"type": "tool/result", "seq": 5, "data": {"callId": "same"}}},
+            ],
+            [
+                {"event": {"type": "tool/result", "seq": 5, "data": {"callId": "same"}}},
+                {"event": {"type": "tool/call", "seq": 10, "data": {"callId": "same", "name": "Bash"}}},
+            ],
+            [
+                {"event": {"type": "tool/call", "seq": 1, "data": {"callId": "same", "name": "Bash", "step": 1, "turn": 1}}},
+                {"event": {"type": "tool/result", "seq": 2, "data": "invalid"}},
+            ],
+            [
+                {"event": {"type": "tool/call", "seq": 1, "data": {"callId": "same", "name": "Bash"}}},
+                {"event": {"type": "tool/result", "seq": 2, "data": {"callId": "same", "error": "invalid"}}},
+            ],
+            [
+                {"event": {"type": "tool/call", "seq": 1, "data": {"callId": "same", "name": "Bash"}}},
+                {"event": {"type": "tool/result", "seq": 1, "data": {"callId": "same"}}},
+            ],
+            [
+                {"event": {"type": "tool/call", "data": {"callId": "same", "name": "Bash"}}},
+                {"event": {"type": "tool/result", "seq": 2, "data": {"callId": "same"}}},
+            ],
+        )
+        for events in fixtures:
+            with self.subTest(events=events):
+                response = {"result": {"ok": True, "value": {"events": events}}}
+                card = analyze_dsh(json.dumps(response).encode(), response, "fixture")
+                self.assertNotEqual(
+                    card["action_chain"]["chains"][0]["outcome_class"], "completed"
+                )
+
+    def test_claude_wrong_role_tool_blocks_do_not_complete(self):
+        rows = [
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "same", "name": "Write", "input": {}},
+                {"type": "tool_result", "tool_use_id": "same", "is_error": False},
+            ]}},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "claude.jsonl"
+            write_jsonl(path, rows)
+            card = analyze_claude_code(path)
+        self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "missing_result")
+        self.assertEqual(card["visible_ledger"]["invalid_tool_block_role_count"], 1)
+
 
 class BindingAndInputGateTests(unittest.TestCase):
     def test_unbound_claude_receipt_cannot_change_action_outcome(self):
@@ -564,6 +678,59 @@ class BindingAndInputGateTests(unittest.TestCase):
         self.assertEqual(card["action_chain"]["chains"][0]["outcome_class"], "missing_result")
         self.assertEqual(card["permission_ledger"]["cli_permission_denial_count"], 0)
         self.assertEqual(card["source"]["cli_result_unbound_count"], 1)
+
+    def test_claude_bound_receipts_dedupe_or_conflict_without_double_counting(self):
+        rows = [{"type": "assistant", "message": {
+            "id": "m1", "role": "assistant", "model": "claude-test",
+            "usage": {"input_tokens": 1, "output_tokens": 1}, "content": [],
+        }}]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            transcript = root / "claude.jsonl"
+            write_jsonl(transcript, rows)
+            transcript_hash = hashlib.sha256(transcript.read_bytes()).hexdigest()
+            base = {
+                "receipt_kind": "result",
+                "transcript_sha256": transcript_hash,
+                "num_turns": 1,
+                "total_cost_usd": 2.5,
+                "is_error": False,
+                "terminal_reason": "completed",
+                "modelUsage": {"claude-test": {"inputTokens": 10, "outputTokens": 2}},
+                "permission_denials": [],
+            }
+            exact = root / "exact.json"
+            equivalent = root / "equivalent.json"
+            conflict = root / "conflict.json"
+            exact.write_text(json.dumps(base, separators=(",", ":")), encoding="utf-8")
+            equivalent.write_text(
+                json.dumps(dict(base, result="synthetic ignored field"), indent=2),
+                encoding="utf-8",
+            )
+            conflict.write_text(json.dumps(dict(base, num_turns=2)), encoding="utf-8")
+
+            exact_card = analyze_claude_code(transcript, [exact, exact])
+            self.assertEqual(exact_card["source"]["cli_result_exact_duplicate_count"], 1)
+            self.assertEqual(exact_card["model_call_ledger"]["cli_num_turns_total"], 1)
+            self.assertEqual(exact_card["model_call_ledger"]["cli_reported_cost_usd"], 2.5)
+
+            equivalent_card = analyze_claude_code(transcript, [exact, equivalent])
+            self.assertEqual(
+                equivalent_card["source"]["cli_result_equivalent_duplicate_count"], 1
+            )
+            self.assertEqual(equivalent_card["source"]["cli_result_conflict_count"], 0)
+            self.assertEqual(equivalent_card["model_call_ledger"]["cli_num_turns_total"], 1)
+            self.assertNotIn("synthetic ignored", json.dumps(equivalent_card))
+
+            conflict_card = analyze_claude_code(transcript, [exact, conflict])
+            self.assertEqual(conflict_card["source"]["cli_result_conflict_count"], 1)
+            self.assertIsNone(conflict_card["model_call_ledger"]["cli_num_turns_total"])
+            self.assertIsNone(conflict_card["model_call_ledger"]["cli_reported_cost_usd"])
+            self.assertEqual(conflict_card["model_call_ledger"]["cli_model_usage"], {})
+            self.assertEqual(
+                conflict_card["model_call_ledger"]["cli_turns_vs_transcript_main_calls"],
+                "conflicting_cli_results",
+            )
 
     def test_dsh_live_response_echo_and_positive_limit_are_required(self):
         class Response:

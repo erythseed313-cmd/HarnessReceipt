@@ -121,6 +121,22 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result["status"], "NOT_COMPARABLE")
         self.assertNotIn("coverage_ratio", result)
 
+    def test_subset_proof_is_bound_to_the_full_evidence_envelopes(self):
+        subset = envelope("a", 10, role="SUBSET")
+        total = envelope("b", 100, role="TOTAL")
+        proof = relation(subset, total)
+        accepted = reconcile_subset_total(subset, total, proof)
+        self.assertEqual(accepted["coverage_ratio"], 0.1)
+        for mutation in (
+            dict(subset, observed_value=90),
+            dict(subset, observation_status="INFERRED"),
+            dict(subset, aggregation_role="TOTAL"),
+        ):
+            with self.subTest(mutation=mutation):
+                result = reconcile_subset_total(mutation, total, proof)
+                self.assertEqual(result["status"], "NOT_COMPARABLE")
+                self.assertNotIn("coverage_ratio", result)
+
 
 class UsageSemanticsTests(unittest.TestCase):
     def usage(self, records, semantics):
@@ -186,9 +202,64 @@ class UsageSemanticsTests(unittest.TestCase):
                 evidence_hash=HASH_A, scope_binding_status="VERIFIED",
             )
 
+    def test_unknown_semantics_cannot_carry_an_observed_total(self):
+        with self.assertRaises(EvidenceError):
+            make_envelope(
+                source_id="a", source_kind="synthetic", scope_key=scope_key_for(SCOPE),
+                scope=SCOPE, claim_kind="token_total", observed_value=10, unit="tokens",
+                evidence_hash=HASH_A, observation_status="OBSERVED",
+                usage_semantics="UNKNOWN", scope_binding_status="VERIFIED",
+            )
+
+    def test_mixed_known_usage_semantics_are_not_comparable(self):
+        def token(source, semantics):
+            return make_envelope(
+                source_id=source, source_kind="synthetic", scope_key=scope_key_for(SCOPE),
+                scope=SCOPE, claim_kind="token_total", observed_value=10, unit="tokens",
+                evidence_hash=HASH_A if source == "a" else HASH_B,
+                usage_semantics=semantics, scope_binding_status="VERIFIED",
+            )
+
+        result = reconcile_observations([
+            token("a", "PER_CALL"), token("b", "CUMULATIVE_SNAPSHOT")
+        ])
+        self.assertEqual(result["status"], "NOT_COMPARABLE")
+        self.assertEqual(result["reasons"], ["usage_semantics_incompatible"])
+
+    def test_subset_proof_cannot_survive_usage_semantics_mutation(self):
+        subset = make_envelope(
+            source_id="a", source_kind="synthetic", scope_key=scope_key_for(SCOPE),
+            scope=SCOPE, claim_kind="token_total", observed_value=10, unit="tokens",
+            evidence_hash=HASH_A, usage_semantics="PER_CALL", aggregation_role="SUBSET",
+            scope_binding_status="VERIFIED",
+        )
+        total = make_envelope(
+            source_id="b", source_kind="synthetic", scope_key=scope_key_for(SCOPE),
+            scope=SCOPE, claim_kind="token_total", observed_value=100, unit="tokens",
+            evidence_hash=HASH_B, usage_semantics="CUMULATIVE_SNAPSHOT",
+            aggregation_role="TOTAL", scope_binding_status="VERIFIED",
+        )
+        proof = make_subset_relation_proof(
+            subset, total,
+            subset_member_hashes=[member_hash("m1")],
+            total_member_hashes=[member_hash("m1"), member_hash("m2")],
+        )
+        mutated = dict(subset, usage_semantics="CUMULATIVE_SNAPSHOT")
+        result = reconcile_subset_total(mutated, total, proof)
+        self.assertEqual(result["status"], "NOT_COMPARABLE")
+        self.assertEqual(result["reasons"], ["subset_relation_unverified"])
+
     def test_handcrafted_unknown_semantics_cannot_bypass_arithmetic(self):
         subset = self.usage([{"call_id": "c1", "total_tokens": 10}], "PER_CALL")
-        total = dict(subset, source_id="b", aggregation_role="TOTAL", usage_semantics="UNKNOWN", observed_value=100)
+        total = dict(
+            subset,
+            source_id="b",
+            aggregation_role="TOTAL",
+            usage_semantics="UNKNOWN",
+            observation_status="UNKNOWN",
+            observed_value=None,
+            reason_code="USAGE_SEMANTICS_UNKNOWN",
+        )
         proof = make_subset_relation_proof(
             subset, total,
             subset_member_hashes=[member_hash("m1")],

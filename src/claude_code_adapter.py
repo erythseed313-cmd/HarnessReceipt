@@ -124,6 +124,59 @@ def _sum_usage(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
     return dict(sorted(total.items()))
 
 
+def _receipt_semantic_projection(receipt: dict[str, Any]) -> dict[str, Any]:
+    turns = receipt.get("num_turns")
+    normalized_turns = (
+        turns
+        if isinstance(turns, int) and not isinstance(turns, bool) and turns >= 0
+        else None
+    )
+    cost = receipt.get("total_cost_usd")
+    normalized_cost = (
+        float(cost)
+        if isinstance(cost, (int, float))
+        and not isinstance(cost, bool)
+        and math.isfinite(float(cost))
+        and cost >= 0
+        else None
+    )
+    model_usage: list[dict[str, Any]] = []
+    raw_model_usage = receipt.get("modelUsage")
+    if isinstance(raw_model_usage, dict):
+        for model, usage_value in raw_model_usage.items():
+            model_usage.append({
+                "model": model if isinstance(model, str) else "",
+                "usage": _normalized_usage(usage_value),
+            })
+    model_usage.sort(key=lambda row: row["model"])
+    denials: list[dict[str, str]] = []
+    raw_denials = receipt.get("permission_denials")
+    if isinstance(raw_denials, list):
+        for denial in raw_denials:
+            if not isinstance(denial, dict):
+                continue
+            identity = denial.get("tool_use_id")
+            if isinstance(identity, str) and identity:
+                denials.append({
+                    "tool_use_id": identity,
+                    "tool": _tool_class(denial.get("tool_name")),
+                })
+    denials.sort(key=lambda row: (row["tool_use_id"], row["tool"]))
+    return {
+        "receipt_kind": _bounded_label(
+            receipt.get("receipt_kind", "unspecified"), RECEIPT_KINDS
+        ),
+        "num_turns": normalized_turns,
+        "is_error": receipt.get("is_error") if isinstance(receipt.get("is_error"), bool) else None,
+        "terminal_reason": _bounded_label(
+            receipt.get("terminal_reason", "unknown"), TERMINAL_REASONS
+        ),
+        "total_cost_usd": normalized_cost,
+        "model_usage": model_usage,
+        "permission_denials": denials,
+    }
+
+
 def _message(record: dict[str, Any]) -> dict[str, Any]:
     value = record.get("message")
     return value if isinstance(value, dict) else {}
@@ -215,6 +268,7 @@ def analyze_claude_code(
     duplicate_tool_result_rows = 0
     conflicting_tool_use_ids: set[str] = set()
     conflicting_tool_result_ids: set[str] = set()
+    invalid_tool_block_role_count = 0
     tool_uses: dict[str, dict[str, Any]] = {}
     tool_results: dict[str, dict[str, Any]] = {}
     block_ordinal = 0
@@ -253,6 +307,9 @@ def analyze_claude_code(
         for block in blocks:
             block_ordinal += 1
             if block.get("type") == "tool_use":
+                if not (record.get("type") == "assistant" and role == "assistant"):
+                    invalid_tool_block_role_count += 1
+                    continue
                 identity = str(block.get("id") or "")
                 if not identity:
                     continue
@@ -280,6 +337,9 @@ def analyze_claude_code(
                 if signature is None:
                     conflicting_tool_use_ids.add(identity)
             if block.get("type") == "tool_result":
+                if not (record.get("type") == "user" and role == "user"):
+                    invalid_tool_block_role_count += 1
+                    continue
                 identity = str(block.get("tool_use_id") or "")
                 if not identity:
                     continue
@@ -317,10 +377,18 @@ def analyze_claude_code(
     permission_denials: dict[str, str] = {}
     cli_model_usage: dict[str, Counter[str]] = {}
     auxiliary_request_lower_bound = 0
+    seen_receipt_hashes: set[str] = set()
+    exact_duplicate_receipts = 0
+    bound_receipts: list[dict[str, Any]] = []
 
     for path in cli_result_paths:
         cli_raw, receipt = _read_json(path)
-        cli_receipt_hashes.append(_sha256_bytes(cli_raw))
+        receipt_hash = _sha256_bytes(cli_raw)
+        if receipt_hash in seen_receipt_hashes:
+            exact_duplicate_receipts += 1
+            continue
+        seen_receipt_hashes.add(receipt_hash)
+        cli_receipt_hashes.append(receipt_hash)
         receipt_bound = receipt.get("transcript_sha256") == _sha256_bytes(raw)
         if receipt_bound:
             cli_receipt_transcript_bound_count += 1
@@ -330,33 +398,42 @@ def analyze_claude_code(
         receipt_kinds[_bounded_label(receipt_kind, RECEIPT_KINDS)] += 1
         if not receipt_bound:
             continue
-        turns = receipt.get("num_turns")
-        if isinstance(turns, int) and not isinstance(turns, bool):
-            cli_turns += max(turns, 0)
-        if receipt.get("is_error") is True:
-            cli_errors += 1
-        terminal_reason = receipt.get("terminal_reason", "unknown")
-        terminal_reasons[_bounded_label(terminal_reason, TERMINAL_REASONS)] += 1
-        cost = receipt.get("total_cost_usd")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(float(cost)) and cost >= 0:
-            cli_cost_total += float(cost)
+        bound_receipts.append(_receipt_semantic_projection(receipt))
+
+    semantic_groups: dict[str, dict[str, Any]] = {}
+    for receipt in bound_receipts:
+        signature = _canonical_fingerprint(receipt)
+        if signature is not None:
+            semantic_groups.setdefault(signature, receipt)
+    equivalent_duplicate_receipts = max(0, len(bound_receipts) - len(semantic_groups))
+    bound_receipt_conflict = len(semantic_groups) > 1 or (
+        bool(bound_receipts) and not semantic_groups
+    )
+    selected_receipt = (
+        next(iter(semantic_groups.values()))
+        if len(semantic_groups) == 1 and not bound_receipt_conflict
+        else None
+    )
+    if selected_receipt is not None:
+        turns = selected_receipt.get("num_turns")
+        if isinstance(turns, int):
+            cli_turns = turns
+        if selected_receipt.get("is_error") is True:
+            cli_errors = 1
+        terminal_reasons[selected_receipt["terminal_reason"]] += 1
+        cost = selected_receipt.get("total_cost_usd")
+        if isinstance(cost, float):
+            cli_cost_total = cost
             cli_cost_observed = True
-        model_usage = receipt.get("modelUsage")
-        if isinstance(model_usage, dict):
-            for model, usage_value in model_usage.items():
-                raw_model_name = model if isinstance(model, str) else ""
-                model_name = _model_family(raw_model_name)
-                cli_model_usage.setdefault(model_name, Counter()).update(_normalized_usage(usage_value))
-                if raw_model_name not in transcript_model_names:
-                    auxiliary_request_lower_bound += 1
-        denials = receipt.get("permission_denials")
-        if isinstance(denials, list):
-            for denial in denials:
-                if not isinstance(denial, dict):
-                    continue
-                identity = denial.get("tool_use_id")
-                if isinstance(identity, str) and identity:
-                    permission_denials[identity] = _tool_class(denial.get("tool_name"))
+        for model_row in selected_receipt.get("model_usage", []):
+            raw_model_name = model_row["model"]
+            model_name = _model_family(raw_model_name)
+            usage = model_row["usage"]
+            cli_model_usage.setdefault(model_name, Counter()).update(usage)
+            if raw_model_name not in transcript_model_names:
+                auxiliary_request_lower_bound += 1
+        for denial in selected_receipt.get("permission_denials", []):
+            permission_denials[denial["tool_use_id"]] = denial["tool"]
 
     chains: list[dict[str, Any]] = []
     lifecycle_order_conflict_count = 0
@@ -424,6 +501,9 @@ def analyze_claude_code(
             "cli_result_kind_counts": dict(sorted(receipt_kinds.items())),
             "cli_result_transcript_bound_count": cli_receipt_transcript_bound_count,
             "cli_result_unbound_count": cli_receipt_unbound_count,
+            "cli_result_exact_duplicate_count": exact_duplicate_receipts,
+            "cli_result_equivalent_duplicate_count": equivalent_duplicate_receipts,
+            "cli_result_conflict_count": int(bound_receipt_conflict),
             "record_count": len(records),
             "invalid_jsonl_count": invalid_jsonl,
         },
@@ -438,15 +518,17 @@ def analyze_claude_code(
             "conflicting_tool_use_id_count": len(conflicting_tool_use_ids),
             "duplicate_tool_result_row_count": duplicate_tool_result_rows,
             "conflicting_tool_result_id_count": len(conflicting_tool_result_ids),
+            "invalid_tool_block_role_count": invalid_tool_block_role_count,
         },
         "model_call_ledger": {
             "main_call_count_from_distinct_message_id": main_calls,
             "model_counts": dict(sorted(model_counts.items())),
             "main_aggregate_usage": _sum_usage(usage_rows),
-            "cli_num_turns_total": cli_turns if cli_receipt_transcript_bound_count else None,
+            "cli_num_turns_total": cli_turns if selected_receipt is not None else None,
             "cli_turns_vs_transcript_main_calls": (
-                "aligned" if cli_receipt_transcript_bound_count and cli_turns == main_calls
-                else "mismatch" if cli_receipt_transcript_bound_count
+                "conflicting_cli_results" if bound_receipt_conflict
+                else "aligned" if selected_receipt is not None and cli_turns == main_calls
+                else "mismatch" if selected_receipt is not None
                 else "unbound_cli_result" if cli_receipt_hashes
                 else "unsupported_without_cli_result"
             ),

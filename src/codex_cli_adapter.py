@@ -146,19 +146,39 @@ def _bounded_denial_candidate(text: Any) -> bool:
     )
 
 
-def _action_proposal_fingerprint(item: dict[str, Any], item_type: str) -> str | None:
+def _action_proposal_fingerprint(
+    item: dict[str, Any], item_type: str
+) -> tuple[bool, str | None]:
+    """Return whether proposal fields are present and their private fingerprint.
+
+    Terminal rows do not always repeat proposal fields.  Missing fields therefore
+    do not overwrite an earlier proposal, while two rows that both carry proposal
+    fields must agree exactly.
+    """
     payload: dict[str, Any] = {"type": item_type}
     if item_type == "command_execution":
+        if "command" not in item:
+            return False, None
         payload["command"] = item.get("command")
+    elif item_type == "file_change":
+        if "changes" not in item:
+            return False, None
+        payload["changes"] = item.get("changes")
     elif item_type == "mcp_tool_call":
+        if not any(key in item for key in ("server", "tool", "arguments")):
+            return False, None
         payload.update({
             "server": item.get("server"),
             "tool": item.get("tool"),
             "arguments": item.get("arguments"),
         })
     elif item_type == "web_search":
+        if "query" not in item:
+            return False, None
         payload["query"] = item.get("query")
-    return _canonical_fingerprint(payload)
+    else:
+        return False, None
+    return True, _canonical_fingerprint(payload)
 
 
 def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -> dict[str, Any]:
@@ -205,13 +225,14 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
         })
         if state["type"] != item_type:
             state["type_conflict"] = True
-        proposal_signature = _action_proposal_fingerprint(item, item_type)
-        if proposal_signature is None:
-            state["proposal_conflict"] = True
-        if "proposal_signature" not in state:
-            state["proposal_signature"] = proposal_signature
-        elif state["proposal_signature"] != proposal_signature:
-            state["proposal_conflict"] = True
+        proposal_observed, proposal_signature = _action_proposal_fingerprint(item, item_type)
+        if proposal_observed:
+            if proposal_signature is None:
+                state["proposal_conflict"] = True
+            elif "proposal_signature" not in state:
+                state["proposal_signature"] = proposal_signature
+            elif state["proposal_signature"] != proposal_signature:
+                state["proposal_conflict"] = True
         if event_type == "item.started":
             state["started"] = True
             state["started_event_count"] += 1

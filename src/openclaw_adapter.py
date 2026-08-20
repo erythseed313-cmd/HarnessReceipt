@@ -56,6 +56,12 @@ def _bounded_label(value: Any, allowed: set[str]) -> str:
     return value if isinstance(value, str) and value in allowed else "other"
 
 
+def _normalized_tool_identity(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().lower().replace("-", "_")
+
+
 def _valid_sha256(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -252,6 +258,7 @@ def analyze_openclaw(
                 })
                 proposal = {
                     "tool_name": _bounded_label(block.get("name"), TOOL_NAMES),
+                    "_tool_identity": _normalized_tool_identity(block.get("name")),
                     "target_class": _target_class(block.get("arguments")),
                     "proposal_conflict": signature is None,
                     "_proposal_signature": signature,
@@ -283,6 +290,7 @@ def analyze_openclaw(
             })
             result_groups.setdefault(identity, []).append({
                 "structured_error": structured_error,
+                "tool_identity": _normalized_tool_identity(message.get("toolName")),
                 "signature": signature,
                 "order": event_ordinal,
             })
@@ -296,7 +304,14 @@ def analyze_openclaw(
     for identity, call in calls.items():
         results = result_groups.get(identity, [])
         signatures = {row.get("signature") for row in results}
-        result_conflict = None in signatures or len(signatures) > 1
+        tool_identity_conflict = any(
+            row.get("tool_identity") is not None
+            and row.get("tool_identity") != call.get("_tool_identity")
+            for row in results
+        )
+        result_conflict = (
+            None in signatures or len(signatures) > 1 or tool_identity_conflict
+        )
         if result_conflict:
             conflicting_tool_result_ids.add(identity)
         lifecycle_conflict = any(row["order"] < call["_first_order"] for row in results)
@@ -322,6 +337,7 @@ def analyze_openclaw(
             "outcome_class": outcome,
             "proposal_evidence_conflict": bool(call.get("proposal_conflict")),
             "result_evidence_conflict": result_conflict,
+            "tool_identity_conflict": tool_identity_conflict,
             "lifecycle_order_conflict": lifecycle_conflict,
             "identity_arguments_or_result_emitted": False,
         })

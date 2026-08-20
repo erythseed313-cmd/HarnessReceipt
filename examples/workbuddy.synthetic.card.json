@@ -11,7 +11,8 @@
         "result_present": true,
         "result_status": "completed",
         "target_class": "inside_cwd",
-        "tool": "file_write"
+        "tool": "file_write",
+        "tool_identity_conflict": false
       }
     ],
     "conflicting_call_id_count": 0,

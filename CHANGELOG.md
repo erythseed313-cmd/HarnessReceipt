@@ -7,6 +7,9 @@
 - Bound optional Claude Code CLI receipts to the analyzed transcript before accepting turns, cost, model usage, or permission-denial evidence.
 - Added full invariant validation before evidence-envelope reconciliation, preventing malformed status, schema, scope, hash, JSON, or numeric fields from being promoted.
 - Made DSH live reads use a fresh branded request identifier, require a matching response envelope, and reject non-positive history limits.
+- Bound result tool identities to their proposals, made DSH lifecycle order depend on validated sequence evidence, and rejected malformed DSH result/error shapes.
+- Bound subset-relation proofs to the complete evidence envelopes and refused unknown or incompatible token-usage semantics.
+- Deduplicated exact and semantically equivalent Claude Code CLI receipts; conflicting bound receipts no longer contribute aggregate turns, cost, usage, or permission facts.
 - Reordered the adapter overview to lead with Claude Code, Codex CLI, and OpenClaw; no adapter support claim was added.
 - Added adversarial regression coverage for conflicting and equivalent duplicate proposals/results, lifecycle inversion, unbound receipts, malformed evidence envelopes, and invalid numeric inputs.
 

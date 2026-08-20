@@ -91,6 +91,9 @@
   },
   "schema_version": "0.1",
   "source": {
+    "cli_result_conflict_count": 0,
+    "cli_result_equivalent_duplicate_count": 0,
+    "cli_result_exact_duplicate_count": 0,
     "cli_result_file_names_emitted": false,
     "cli_result_kind_counts": {
       "other": 1
@@ -114,6 +117,7 @@
     "duplicate_tool_result_row_count": 0,
     "duplicate_tool_use_row_count": 0,
     "duplicate_usage_conflicts": 0,
+    "invalid_tool_block_role_count": 0,
     "tool_result_message_row_count": 1,
     "user_prompt_count": 1
   }

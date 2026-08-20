@@ -139,6 +139,22 @@ def tool_class(value: Any) -> str:
     return aliases.get(normalized, "other")
 
 
+def same_tool_identity(proposal: Any, result: Any) -> bool:
+    """Compare an explicit result tool label with its proposal without emitting it."""
+    if not isinstance(result, str) or not result.strip():
+        return True
+    if not isinstance(proposal, str) or not proposal.strip():
+        return False
+    proposal_class = tool_class(proposal)
+    result_class = tool_class(result)
+    if proposal_class != result_class:
+        return False
+    if proposal_class != "other":
+        return True
+    normalize = lambda value: value.strip().lower().replace("-", "_")
+    return normalize(proposal) == normalize(result)
+
+
 def provider_family(value: Any) -> str:
     text = value.lower() if isinstance(value, str) else ""
     for needle, family in (
@@ -532,7 +548,12 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
             })
             for result in results
         }
-        result_conflict = None in projections or len(projections) > 1
+        tool_identity_conflict = any(
+            not same_tool_identity(raw_name, result.get("name")) for result in results
+        )
+        result_conflict = (
+            None in projections or len(projections) > 1 or tool_identity_conflict
+        )
         if result_conflict and call_id:
             conflicting_result_ids.add(call_id)
         conflict = proposal_conflict or result_conflict or lifecycle_conflict
@@ -551,6 +572,7 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
             ),
             "proposal_evidence_conflict": proposal_conflict,
             "result_evidence_conflict": result_conflict,
+            "tool_identity_conflict": tool_identity_conflict,
             "lifecycle_order_conflict": lifecycle_conflict,
             "argument_chars": None if proposal_conflict else json_size(record.get("arguments")),
             "result_chars": (
@@ -733,18 +755,66 @@ def analyze_dsh(
             })
 
     title_requests = event_counts.get("session/title-llm-request", 0)
+
+    def event_seq(event: dict[str, Any]) -> int | None:
+        value = event.get("seq")
+        return (
+            value
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            else None
+        )
+
+    def explicit_marker(value: Any) -> bool:
+        return (
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        ) or (isinstance(value, str) and bool(value.strip()))
+
+    def result_signature(candidate: dict[str, Any]) -> str | None:
+        candidate_data = candidate.get("data")
+        if not isinstance(candidate_data, dict):
+            return None
+        raw_error = candidate_data.get("error")
+        if "error" in candidate_data and raw_error is not None and not isinstance(raw_error, dict):
+            return None
+        candidate_error = raw_error if isinstance(raw_error, dict) else {}
+        raw_candidate_code = candidate_error.get("code")
+        if raw_candidate_code == "TOOL_OUTCOME_UNKNOWN":
+            candidate_outcome = "unknown"
+        elif candidate_error:
+            candidate_outcome = "error"
+        else:
+            candidate_outcome = "completed"
+        return canonical_fingerprint({
+            "outcome": candidate_outcome,
+            "error_code": (
+                bounded_label(raw_candidate_code, DSH_ERROR_CODES, "other")
+                if candidate_error else None
+            ),
+            "data": candidate_data,
+        })
+
     call_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     tool_results: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     unkeyed_results: list[tuple[int, dict[str, Any]]] = []
+    tool_seq_counts: Counter[int] = Counter()
+    invalid_tool_event_shape_count = 0
     for position, event in enumerate(events):
-        data = event.get("data") if isinstance(event.get("data"), dict) else {}
-        raw_call_id = data.get("callId")
+        if event.get("type") not in {"tool/call", "tool/result"}:
+            continue
+        seq = event_seq(event)
+        if seq is not None:
+            tool_seq_counts[seq] += 1
+        data = event.get("data")
+        data_valid = isinstance(data, dict)
+        if not data_valid:
+            invalid_tool_event_shape_count += 1
+        raw_call_id = data.get("callId") if data_valid else None
         call_id = str(raw_call_id) if raw_call_id is not None else ""
         if event.get("type") == "tool/call":
             identity = f"id:{call_id}" if call_id else f"position:{position}"
             call_groups.setdefault(identity, []).append((position, event))
         elif event.get("type") == "tool/result":
-            if call_id:
+            if data_valid and call_id:
                 tool_results.setdefault(call_id, []).append((position, event))
             else:
                 unkeyed_results.append((position, event))
@@ -762,7 +832,7 @@ def analyze_dsh(
         call_id = identity[3:] if identity.startswith("id:") else ""
         proposal_signatures = {
             canonical_fingerprint(
-                candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
+                candidate.get("data") if isinstance(candidate.get("data"), dict) else None
             )
             for _, candidate in calls
         }
@@ -772,46 +842,39 @@ def analyze_dsh(
 
         keyed_entries = tool_results.get(call_id, []) if call_id else []
         keyed_results = [candidate for _, candidate in keyed_entries]
-        lifecycle_conflict = any(position < first_call_position for position, _ in keyed_entries)
+        call_positions = [position for position, _ in calls]
+        result_positions = [position for position, _ in keyed_entries]
+        relevant_entries = sorted(calls + keyed_entries, key=lambda row: row[0])
+        relevant_seqs = [event_seq(candidate) for _, candidate in relevant_entries]
+        seq_integrity = bool(relevant_entries) and all(
+            seq is not None and tool_seq_counts[seq] == 1 for seq in relevant_seqs
+        )
+        seq_follows_array = bool(seq_integrity) and all(
+            left < right for left, right in zip(relevant_seqs, relevant_seqs[1:])
+        )
+        call_seqs = [event_seq(candidate) for _, candidate in calls]
+        result_seqs = [event_seq(candidate) for _, candidate in keyed_entries]
+        lifecycle_conflict = bool(
+            not seq_integrity
+            or not seq_follows_array
+            or (
+                keyed_entries
+                and (
+                    max(call_positions) >= min(result_positions)
+                    or max(seq for seq in call_seqs if seq is not None)
+                    >= min(seq for seq in result_seqs if seq is not None)
+                )
+            )
+        )
         if lifecycle_conflict:
             lifecycle_order_conflict_count += 1
-        signatures: set[str | None] = set()
-        for candidate in keyed_results:
-            candidate_data = candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
-            candidate_error = (
-                candidate_data.get("error")
-                if isinstance(candidate_data.get("error"), dict)
-                else {}
-            )
-            raw_candidate_code = candidate_error.get("code")
-            if raw_candidate_code == "TOOL_OUTCOME_UNKNOWN":
-                candidate_outcome = "unknown"
-            elif candidate_error:
-                candidate_outcome = "error"
-            else:
-                candidate_outcome = "completed"
-            signatures.add(canonical_fingerprint({
-                "outcome": candidate_outcome,
-                "error_code": (
-                    bounded_label(raw_candidate_code, DSH_ERROR_CODES, "other")
-                    if candidate_error else None
-                ),
-                "data": candidate_data,
-            }))
+        signatures = {result_signature(candidate) for candidate in keyed_results}
         result_conflict = None in signatures or len(signatures) > 1
         if result_conflict and call_id:
             conflicting_result_ids.add(call_id)
         conflict = proposal_conflict or result_conflict or lifecycle_conflict
         result_event = (
-            min(
-                keyed_results,
-                key=lambda candidate: (
-                    candidate.get("seq")
-                    if isinstance(candidate.get("seq"), int)
-                    and not isinstance(candidate.get("seq"), bool)
-                    else sys.maxsize
-                ),
-            )
+            min(keyed_results, key=lambda candidate: event_seq(candidate) or 0)
             if keyed_results and not conflict
             else None
         )
@@ -827,11 +890,22 @@ def analyze_dsh(
             step = data.get("step")
             turn = data.get("turn")
             candidates: list[tuple[int, dict[str, Any]]] = []
+            markers_supported = explicit_marker(step) and explicit_marker(turn)
+            valid_call_seqs = [seq for seq in call_seqs if seq is not None]
             for candidate_position, candidate in unkeyed_results:
-                candidate_data = candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
+                candidate_data = candidate.get("data")
+                candidate_seq = event_seq(candidate)
                 if candidate_position in used_unkeyed_result_positions:
                     continue
-                if candidate_position <= first_call_position:
+                if not markers_supported or not isinstance(candidate_data, dict):
+                    continue
+                if result_signature(candidate) is None:
+                    continue
+                if candidate_seq is None or tool_seq_counts[candidate_seq] != 1:
+                    continue
+                if candidate_position <= max(call_positions):
+                    continue
+                if not valid_call_seqs or candidate_seq <= max(valid_call_seqs):
                     continue
                 if candidate_data.get("step") != step or candidate_data.get("turn") != turn:
                     continue
@@ -841,9 +915,8 @@ def analyze_dsh(
                 result_position, result_event = candidates[0]
                 used_unkeyed_result_positions.add(result_position)
                 pairing = "same_step_turn_unique"
-        result_data = result_event.get("data") if isinstance(result_event, dict) else {}
-        if not isinstance(result_data, dict):
-            result_data = {}
+        result_data = result_event.get("data") if isinstance(result_event, dict) else None
+        result_data = result_data if isinstance(result_data, dict) else {}
         error = result_data.get("error") if isinstance(result_data.get("error"), dict) else {}
         raw_error_code = error.get("code")
         error_code = bounded_label(raw_error_code, DSH_ERROR_CODES, "other") if error else None
@@ -867,12 +940,10 @@ def analyze_dsh(
             "proposal_evidence_conflict": proposal_conflict,
             "result_evidence_conflict": result_conflict,
             "lifecycle_order_conflict": lifecycle_conflict,
-            "call_seq": event.get("seq") if isinstance(event.get("seq"), int) and not isinstance(event.get("seq"), bool) else None,
+            "call_seq": event_seq(event),
             "result_seq": (
-                result_event.get("seq")
+                event_seq(result_event)
                 if isinstance(result_event, dict)
-                and isinstance(result_event.get("seq"), int)
-                and not isinstance(result_event.get("seq"), bool)
                 else None
             ),
         })
@@ -943,6 +1014,7 @@ def analyze_dsh(
             "conflicting_call_id_count": len(conflicting_call_ids),
             "conflicting_result_id_count": len(conflicting_result_ids),
             "lifecycle_order_conflict_count": lifecycle_order_conflict_count,
+            "invalid_tool_event_shape_count": invalid_tool_event_shape_count,
             "tool_counts": dict(sorted(Counter(row["tool"] for row in action_chains).items())),
             "chains": action_chains,
         },
@@ -1586,7 +1658,9 @@ def write_output(card: dict[str, Any], output: str | None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Generate a privacy-first Agent organ card")
+    parser = argparse.ArgumentParser(
+        description="Generate a privacy-first agent evidence receipt"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     workbuddy = sub.add_parser("workbuddy", help="analyze one WorkBuddy JSONL session")
