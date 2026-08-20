@@ -5,6 +5,7 @@
         "input_bytes": 76,
         "outcome_class": "completed",
         "permission_denial_receipt": false,
+        "result_evidence_conflict": false,
         "result_present": true,
         "target_class": "inside_workspace",
         "tool": "file_write",
@@ -100,8 +101,10 @@
   },
   "visible_ledger": {
     "assistant_jsonl_row_count": 3,
+    "conflicting_tool_result_id_count": 0,
     "distinct_assistant_message_count": 2,
     "duplicate_assistant_rows": 1,
+    "duplicate_tool_result_row_count": 0,
     "duplicate_usage_conflicts": 0,
     "tool_result_message_row_count": 1,
     "user_prompt_count": 1

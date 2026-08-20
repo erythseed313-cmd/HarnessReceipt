@@ -5,12 +5,15 @@
         "argument_chars": 70,
         "outcome_class": "completed",
         "result_chars": 33,
+        "result_evidence_conflict": false,
         "result_present": true,
         "result_status": "completed",
         "target_class": "inside_cwd",
         "tool": "file_write"
       }
     ],
+    "conflicting_result_id_count": 0,
+    "duplicate_result_count": 0,
     "tool_call_count": 1,
     "tool_counts": {
       "file_write": 1
@@ -51,6 +54,8 @@
       "total_tokens": 16
     },
     "call_count_lower_bound": 1,
+    "duplicate_model_message_rows": 0,
+    "duplicate_usage_conflicts": 0,
     "grouping_rule": "provider_message_id_then_record_id_then_ordinal",
     "observed_statistics": {
       "input_tokens_max": 12,

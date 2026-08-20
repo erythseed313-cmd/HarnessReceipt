@@ -4,6 +4,8 @@
   <img src="assets/harnessreceipt-mark-1024.png" width="160" alt="HarnessReceipt interlocking HR logo">
 </p>
 
+HarnessReceipt compares what an agent appears to have done with what its ledgers and independent receipts can actually support.
+
 HarnessReceipt is a local, read-only evidence lens for agent harness ledgers.
 It turns supported session artifacts into content-free structural cards: model-call lower bounds, tool-action chains, permission outcomes, bounded effect fingerprints, and explicit unknowns.
 
@@ -27,13 +29,13 @@ Those layers are related, but they are not interchangeable. HarnessReceipt keeps
 
 ## Current adapters
 
-- WorkBuddy JSONL
-- DeepSeek Harness session history
-- Hermes content-free observations
-- Pi content-free observations
 - Claude Code JSONL plus optional content-free CLI receipts
 - Codex CLI `exec --json` streams plus an optional bound effect receipt
 - OpenClaw visible-session JSONL plus bound CLI, trajectory, and effect receipts
+- Hermes content-free observations
+- Pi content-free observations
+- DeepSeek Harness session history
+- WorkBuddy JSONL
 - a small predeclared assertion bridge
 
 Adapter support means “the recorded fields can be interpreted within documented limits.” It does not certify the underlying harness.
@@ -67,6 +69,8 @@ python3 src/harness_receipt.py claude-code \
 
 Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. Plan-mode self-restraint is not called a permission denial unless a tool attempt and denial receipt are both observed.
 
+Across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw, byte-equivalent duplicate terminal/result evidence is tolerated. If the same action identifier carries different result evidence, the action stays `unknown_conflicting_results`; HarnessReceipt does not choose the more convenient row.
+
 ## Codex CLI and OpenClaw
 
 ```bash
@@ -92,6 +96,7 @@ Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandb
 - A title event is an auxiliary-call candidate, not automatic billing proof.
 - Usage fields from different harnesses are not assumed comparable.
 - Missing, ambiguous, conflicting, or unsupported evidence stays unknown.
+- Negative, fractional, boolean, or non-finite token counts are not promoted into usage totals.
 - Cards never intentionally emit prompt text, tool input/output bodies, absolute paths, credential values, file names, or session/request identifiers.
 - The low-level `evidence_core` builders accept already bounded, content-free values; callers using them directly are responsible for applying the same projection before construction.
 

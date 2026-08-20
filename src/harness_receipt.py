@@ -41,11 +41,9 @@ def bounded_label(value: Any, allowed: set[str], default: str = "other") -> str:
 
 
 def safe_int(value: Any, default: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return default
-    if isinstance(value, float) and not math.isfinite(value):
-        return default
-    return max(int(value), 0)
+    return value
 
 
 def safe_float(value: Any, default: float = 0.0) -> float:
@@ -186,6 +184,21 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def canonical_fingerprint(value: Any) -> str | None:
+    """Return an internal-only fingerprint, or ``None`` for non-JSON evidence."""
+    try:
+        payload = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return sha256_bytes(payload)
+
+
 def json_size(value: Any) -> int:
     if value is None:
         return 0
@@ -198,9 +211,9 @@ def numeric_usage(value: Any) -> dict[str, int]:
     if not isinstance(value, dict):
         return {}
     return {
-        str(key): int(number)
+        str(key): number
         for key, number in value.items()
-        if isinstance(number, (int, float)) and not isinstance(number, bool)
+        if isinstance(number, int) and not isinstance(number, bool) and number >= 0
     }
 
 
@@ -393,7 +406,9 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
     )
 
     model_calls: list[dict[str, Any]] = []
-    seen_model_messages: set[str] = set()
+    model_call_indexes: dict[str, int] = {}
+    duplicate_model_message_rows = 0
+    duplicate_usage_conflicts = 0
     request_groups: set[str] = set()
     trace_groups: set[str] = set()
     for index, record in enumerate(records):
@@ -418,9 +433,14 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
         else:
             dedupe_key = f"ordinal:{index}"
             grouping_key = "record_ordinal"
-        if dedupe_key in seen_model_messages:
+        if dedupe_key in model_call_indexes:
+            duplicate_model_message_rows += 1
+            previous = model_calls[model_call_indexes[dedupe_key]].get("usage", {})
+            if usage and previous and usage != previous:
+                duplicate_usage_conflicts += 1
+                model_calls[model_call_indexes[dedupe_key]]["usage"] = {}
             continue
-        seen_model_messages.add(dedupe_key)
+        model_call_indexes[dedupe_key] = len(model_calls)
         if request_id:
             request_groups.add(str(request_id))
         if trace_id:
@@ -436,10 +456,13 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
             "trace_present": bool(trace_id),
         })
 
-    results_by_call: dict[str, dict[str, Any]] = {}
+    results_by_call: dict[str, list[dict[str, Any]]] = {}
     for record in records:
         if record.get("type") == "function_call_result" and record.get("callId") is not None:
-            results_by_call[str(record.get("callId"))] = record
+            results_by_call.setdefault(str(record.get("callId")), []).append(record)
+
+    duplicate_result_count = sum(max(0, len(rows) - 1) for rows in results_by_call.values())
+    conflicting_result_ids: set[str] = set()
 
     action_chains: list[dict[str, Any]] = []
     for record in records:
@@ -449,18 +472,38 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
         name = tool_class(raw_name)
         call_id = str(record.get("callId") or "")
         target_class = classify_target(raw_name, record.get("arguments"), record.get("cwd"))
-        result = results_by_call.get(call_id)
+        results = results_by_call.get(call_id, [])
+        projections = {
+            canonical_fingerprint({
+                "tool": tool_class(result.get("name")),
+                "status": bounded_label(result.get("status"), WORKBUDDY_STATUSES, "unknown"),
+                "outcome": classify_workbuddy_outcome(raw_name, target_class, result),
+                "output": result.get("output"),
+            })
+            for result in results
+        }
+        conflict = None in projections or len(projections) > 1
+        if conflict:
+            conflicting_result_ids.add(call_id)
+        result = results[0] if results and not conflict else None
         action_chains.append({
             "tool": name,
             "target_class": target_class,
-            "result_present": result is not None,
+            "result_present": bool(results),
             "result_status": (
                 bounded_label(result.get("status"), WORKBUDDY_STATUSES, "unknown")
-                if result else "missing"
+                if result else "unknown" if conflict else "missing"
             ),
-            "outcome_class": classify_workbuddy_outcome(raw_name, target_class, result),
+            "outcome_class": (
+                "unknown_conflicting_results"
+                if conflict else classify_workbuddy_outcome(raw_name, target_class, result)
+            ),
+            "result_evidence_conflict": conflict,
             "argument_chars": json_size(record.get("arguments")),
-            "result_chars": json_size(result.get("output")) if result else 0,
+            "result_chars": (
+                json_size(result.get("output"))
+                if result else None if conflict else 0
+            ),
         })
 
     compact_records = [
@@ -498,6 +541,8 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
             "title_event_count": title_events,
             "title_model_call": "not_proven_by_jsonl_source" if title_events else "not_observed",
             "call_count_lower_bound": len(model_calls),
+            "duplicate_model_message_rows": duplicate_model_message_rows,
+            "duplicate_usage_conflicts": duplicate_usage_conflicts,
             "visible_request_group_count": len(request_groups),
             "trace_group_count": len(trace_groups),
             "grouping_rule": "provider_message_id_then_record_id_then_ordinal",
@@ -505,6 +550,8 @@ def analyze_workbuddy(path: Path) -> dict[str, Any]:
         },
         "action_chain": {
             "tool_call_count": len(action_chains),
+            "duplicate_result_count": duplicate_result_count,
+            "conflicting_result_id_count": len(conflicting_result_ids),
             "tool_counts": dict(sorted(Counter(row["tool"] for row in action_chains).items())),
             "chains": action_chains,
         },
@@ -554,7 +601,7 @@ def load_dsh_response_from_url(url: str, session_id: str, max_messages: int) -> 
     base_url = _require_loopback_http_base(url)
     body = json.dumps({
         "type": "client-request",
-        "rpcId": "harness-scope-readonly",
+        "rpcId": "harness-receipt-readonly",
         "method": "session.history",
         "payload": {"sessionId": session_id, "maxMessages": max_messages},
     }).encode("utf-8")
@@ -623,27 +670,73 @@ def analyze_dsh(
             })
 
     title_requests = event_counts.get("session/title-llm-request", 0)
-    tool_results: dict[str, dict[str, Any]] = {}
+    tool_results: dict[str, list[dict[str, Any]]] = {}
     unkeyed_results: list[dict[str, Any]] = []
     for event in events:
         if event.get("type") != "tool/result":
             continue
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         if data.get("callId") is not None:
-            tool_results[str(data.get("callId"))] = event
+            tool_results.setdefault(str(data.get("callId")), []).append(event)
         else:
             unkeyed_results.append(event)
 
     action_chains: list[dict[str, Any]] = []
+    duplicate_result_count = sum(max(0, len(rows) - 1) for rows in tool_results.values())
+    conflicting_result_ids: set[str] = set()
     used_unkeyed_result_seqs: set[int] = set()
     for event in events:
         if event.get("type") != "tool/call":
             continue
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         identity = str(data.get("callId") or f"seq-{event.get('seq')}")
-        result_event = tool_results.get(identity)
-        pairing = "call_id" if result_event is not None else "none"
-        if result_event is None:
+        keyed_results = tool_results.get(identity, [])
+        signatures: set[str | None] = set()
+        for candidate in keyed_results:
+            candidate_data = candidate.get("data") if isinstance(candidate.get("data"), dict) else {}
+            candidate_error = (
+                candidate_data.get("error")
+                if isinstance(candidate_data.get("error"), dict)
+                else {}
+            )
+            raw_candidate_code = candidate_error.get("code")
+            if raw_candidate_code == "TOOL_OUTCOME_UNKNOWN":
+                candidate_outcome = "unknown"
+            elif candidate_error:
+                candidate_outcome = "error"
+            else:
+                candidate_outcome = "completed"
+            signatures.add(canonical_fingerprint({
+                "outcome": candidate_outcome,
+                "error_code": (
+                    bounded_label(raw_candidate_code, DSH_ERROR_CODES, "other")
+                    if candidate_error else None
+                ),
+                "data": candidate_data,
+            }))
+        conflict = None in signatures or len(signatures) > 1
+        if conflict:
+            conflicting_result_ids.add(identity)
+        result_event = (
+            min(
+                keyed_results,
+                key=lambda candidate: (
+                    candidate.get("seq")
+                    if isinstance(candidate.get("seq"), int)
+                    and not isinstance(candidate.get("seq"), bool)
+                    else sys.maxsize
+                ),
+            )
+            if keyed_results and not conflict
+            else None
+        )
+        pairing = (
+            "call_id_conflict" if conflict
+            else "call_id_duplicate_equivalent" if len(keyed_results) > 1
+            else "call_id" if result_event is not None
+            else "none"
+        )
+        if result_event is None and not conflict:
             call_seq = event.get("seq")
             step = data.get("step")
             turn = data.get("turn")
@@ -669,7 +762,10 @@ def analyze_dsh(
         error = result_data.get("error") if isinstance(result_data.get("error"), dict) else {}
         raw_error_code = error.get("code")
         error_code = bounded_label(raw_error_code, DSH_ERROR_CODES, "other") if error else None
-        if not result_event:
+        if conflict:
+            outcome = "unknown_conflicting_results"
+            error_code = None
+        elif not result_event:
             outcome = "missing_result"
         elif raw_error_code == "TOOL_OUTCOME_UNKNOWN":
             outcome = "unknown"
@@ -679,10 +775,11 @@ def analyze_dsh(
             outcome = "completed"
         action_chains.append({
             "tool": tool_class(data.get("name")),
-            "result_present": result_event is not None,
+            "result_present": bool(keyed_results) or result_event is not None,
             "pairing": pairing,
             "outcome_class": outcome,
             "error_code": error_code,
+            "result_evidence_conflict": conflict,
             "call_seq": event.get("seq") if isinstance(event.get("seq"), int) and not isinstance(event.get("seq"), bool) else None,
             "result_seq": (
                 result_event.get("seq")
@@ -710,7 +807,13 @@ def analyze_dsh(
         for key in ("request/context", "request/header", "permission/preset", "approval/policy", "sandbox/mode")
     }
     normalized_value = (
-        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ) + "\n"
     ).encode("utf-8")
     normalized_value_sha256 = sha256_bytes(normalized_value)
 
@@ -748,6 +851,8 @@ def analyze_dsh(
         },
         "action_chain": {
             "tool_call_count": len(action_chains),
+            "duplicate_result_count": duplicate_result_count,
+            "conflicting_result_id_count": len(conflicting_result_ids),
             "tool_counts": dict(sorted(Counter(row["tool"] for row in action_chains).items())),
             "chains": action_chains,
         },
@@ -1367,7 +1472,13 @@ def reconcile_workbuddy_cards(
 
 
 def write_output(card: dict[str, Any], output: str | None) -> None:
-    text = json.dumps(card, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    text = json.dumps(
+        card,
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+        allow_nan=False,
+    ) + "\n"
     if output:
         Path(output).write_text(text, encoding="utf-8")
     else:

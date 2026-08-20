@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from typing import Any, Iterable
 
@@ -27,9 +28,21 @@ class EvidenceError(ValueError):
     pass
 
 
+def _is_non_negative_number(value: Any, *, integer_only: bool = False) -> bool:
+    if isinstance(value, bool):
+        return False
+    if integer_only:
+        return isinstance(value, int) and value >= 0
+    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
 def canonical_sha256(value: Any) -> str:
     payload = json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -75,6 +88,16 @@ def make_envelope(
         raise EvidenceError("scope must be an object")
     if claim_kind == "token_total" and usage_semantics is None:
         raise EvidenceError("token_total requires explicit usage_semantics")
+    if claim_kind == "token_total" and observation_status == "OBSERVED" and not (
+        _is_non_negative_number(observed_value, integer_only=True)
+    ):
+        raise EvidenceError("observed token_total must be a non-negative integer")
+    try:
+        canonical_sha256(observed_value)
+        if derivation is not None:
+            canonical_sha256(derivation)
+    except (TypeError, ValueError) as error:
+        raise EvidenceError("evidence values must be RFC 8259 compatible JSON") from error
     normalized = normalized_scope(scope)
     if scope_binding_status == "VERIFIED" and scope_key != scope_key_for(normalized):
         raise EvidenceError("verified scope_key must be computed from normalized scope")
@@ -257,10 +280,24 @@ def reconcile_observations(envelopes: Iterable[dict[str, Any]]) -> dict[str, Any
             "evidence_hashes": [item.get("evidence_hash") for item in items],
         }
 
-    canonical_values = {
-        json.dumps(item.get("observed_value"), ensure_ascii=False, sort_keys=True)
+    claim_kind = next(iter(claim_kinds))
+    if claim_kind == "token_total" and any(
+        not _is_non_negative_number(item.get("observed_value"), integer_only=True)
         for item in items
-    }
+    ):
+        return {"status": "NOT_COMPARABLE", "reasons": ["invalid_token_total"]}
+    try:
+        canonical_values = {
+            json.dumps(
+                item.get("observed_value"),
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            for item in items
+        }
+    except (TypeError, ValueError):
+        return {"status": "NOT_COMPARABLE", "reasons": ["non_json_value"]}
     if len(canonical_values) == 1:
         status = (
             "INFERRED"
@@ -350,7 +387,11 @@ def reconcile_subset_total(
 
     subset_value = subset.get("observed_value")
     total_value = total.get("observed_value")
-    if not all(isinstance(value, (int, float)) and value >= 0 for value in (subset_value, total_value)):
+    integer_only = subset.get("claim_kind") == "token_total"
+    if not all(
+        _is_non_negative_number(value, integer_only=integer_only)
+        for value in (subset_value, total_value)
+    ):
         return {"status": "NOT_COMPARABLE", "reasons": ["non_numeric_or_negative_value"]}
     if subset_value > total_value:
         return {
@@ -412,11 +453,16 @@ def usage_envelope_from_records(
         raise EvidenceError("usage records are required")
 
     if usage_semantics == "PER_CALL":
-        by_call: dict[str, int | float] = {}
+        by_call: dict[str, int] = {}
         for record in records:
             call_id = record.get("call_id")
             value = record.get("total_tokens")
-            if not call_id or not isinstance(value, (int, float)) or value < 0:
+            if (
+                not call_id
+                or not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+            ):
                 raise EvidenceError("PER_CALL records require call_id and non-negative total_tokens")
             if call_id in by_call and by_call[call_id] != value:
                 return make_envelope(
@@ -443,11 +489,18 @@ def usage_envelope_from_records(
             "distinct_call_count": len(by_call),
         }
     else:
-        by_sequence: dict[int, int | float] = {}
+        by_sequence: dict[int, int] = {}
         for record in records:
             sequence = record.get("sequence")
             value = record.get("total_tokens")
-            if not isinstance(sequence, int) or not isinstance(value, (int, float)) or value < 0:
+            if (
+                not isinstance(sequence, int)
+                or isinstance(sequence, bool)
+                or sequence < 0
+                or not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+            ):
                 raise EvidenceError(
                     "CUMULATIVE_SNAPSHOT records require integer sequence and non-negative total_tokens"
                 )

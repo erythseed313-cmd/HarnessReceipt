@@ -38,7 +38,13 @@ def _safe_count(value: Any) -> int:
 
 
 def _scope_anchor(value: Any) -> str:
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
     return _sha256(encoded)
 
 

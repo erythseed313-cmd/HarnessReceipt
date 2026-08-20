@@ -12,6 +12,8 @@ HarnessReceipt is designed to run locally and emit a reduced structural card. It
 
 Where correlation is necessary, the current adapters use counts, bounded classifications, sizes, or SHA-256 anchors.
 
+Adapters may compute internal-only fingerprints to compare duplicate result evidence. Those comparison fingerprints are not emitted in cards.
+
 Adapter input is treated as untrusted even when it self-reports a safe privacy shape. Supported adapters reconstruct their output field by field: unknown labels become `other` or `unknown`, hashes must match canonical SHA-256 form, and arbitrary nested objects are not copied into cards.
 
 ## Important limits

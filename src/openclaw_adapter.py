@@ -38,6 +38,20 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _canonical_fingerprint(value: Any) -> str | None:
+    try:
+        payload = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return _sha256(payload)
+
+
 def _bounded_label(value: Any, allowed: set[str]) -> str:
     return value if isinstance(value, str) and value in allowed else "other"
 
@@ -77,7 +91,13 @@ def _bounded_effect(value: Any) -> dict[str, Any]:
     return {
         "receipt_supplied": True,
         "state": state,
-        "bytes": value.get("bytes") if isinstance(value.get("bytes"), int) and not isinstance(value.get("bytes"), bool) else None,
+        "bytes": (
+            value.get("bytes")
+            if isinstance(value.get("bytes"), int)
+            and not isinstance(value.get("bytes"), bool)
+            and value.get("bytes") >= 0
+            else None
+        ),
         "sha256": digest,
         "label_or_content_emitted": False,
     }
@@ -116,12 +136,12 @@ def _numeric_usage(value: Any) -> dict[str, int]:
     result: dict[str, int] = {}
     for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
         number = value.get(key)
-        if isinstance(number, (int, float)) and not isinstance(number, bool):
-            result[key] = int(number)
+        if isinstance(number, int) and not isinstance(number, bool) and number >= 0:
+            result[key] = number
     if "totalTokens" not in result:
         number = value.get("total")
-        if isinstance(number, (int, float)) and not isinstance(number, bool):
-            result["totalTokens"] = int(number)
+        if isinstance(number, int) and not isinstance(number, bool) and number >= 0:
+            result["totalTokens"] = number
     return result
 
 
@@ -188,6 +208,7 @@ def analyze_openclaw(
     tool_result_message_count = 0
     unmatched_tool_results = 0
     duplicate_tool_results = 0
+    conflicting_tool_result_ids: set[str] = set()
     calls: dict[str, dict[str, Any]] = {}
     anonymous_call = 0
 
@@ -226,6 +247,7 @@ def analyze_openclaw(
                     "target_class": _target_class(block.get("arguments")),
                     "result_present": False,
                     "structured_error": None,
+                    "result_conflict": False,
                 }
 
         elif role == "toolResult":
@@ -235,14 +257,32 @@ def analyze_openclaw(
                 unmatched_tool_results += 1
                 continue
             call = calls[identity]
+            structured_error = (
+                message.get("isError") if isinstance(message.get("isError"), bool) else None
+            )
+            signature = _canonical_fingerprint({
+                "structured_error": structured_error,
+                "tool_name": _bounded_label(message.get("toolName"), TOOL_NAMES),
+                "content": message.get("content"),
+            })
             if call["result_present"]:
                 duplicate_tool_results += 1
+                if signature is None or call.get("_result_signature") != signature:
+                    call["result_conflict"] = True
+                    conflicting_tool_result_ids.add(identity)
+                continue
             call["result_present"] = True
-            call["structured_error"] = message.get("isError") if isinstance(message.get("isError"), bool) else None
+            call["structured_error"] = structured_error
+            call["_result_signature"] = signature
+            if signature is None:
+                call["result_conflict"] = True
+                conflicting_tool_result_ids.add(identity)
 
     actions: list[dict[str, Any]] = []
     for call in calls.values():
-        if not call["result_present"]:
+        if call.get("result_conflict") is True:
+            outcome = "unknown_conflicting_results"
+        elif not call["result_present"]:
             outcome = "unknown_missing_result"
         elif call["structured_error"] is True:
             outcome = "error"
@@ -256,6 +296,7 @@ def analyze_openclaw(
             "result_present": call["result_present"],
             "structured_error_flag": call["structured_error"],
             "outcome_class": outcome,
+            "result_evidence_conflict": bool(call.get("result_conflict")),
             "identity_arguments_or_result_emitted": False,
         })
 
@@ -401,6 +442,7 @@ def analyze_openclaw(
             "tool_result_message_count": tool_result_message_count,
             "unmatched_tool_result_count": unmatched_tool_results,
             "duplicate_tool_result_count": duplicate_tool_results,
+            "conflicting_tool_result_id_count": len(conflicting_tool_result_ids),
             "identifiers_emitted": False,
         },
         "model_call_ledger": {

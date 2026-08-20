@@ -198,6 +198,15 @@ class UsageSemanticsTests(unittest.TestCase):
         self.assertEqual(result["status"], "UNKNOWN")
         self.assertNotIn("coverage_ratio", result)
 
+    def test_handcrafted_invalid_token_totals_cannot_bypass_reconciliation(self):
+        valid = self.usage([{"call_id": "c1", "total_tokens": 10}], "PER_CALL")
+        for invalid in (True, -1, 1.5, float("nan"), float("inf")):
+            with self.subTest(invalid=repr(invalid)):
+                malformed = dict(valid, source_id="b", observed_value=invalid)
+                result = reconcile_observations([valid, malformed])
+                self.assertEqual(result["status"], "NOT_COMPARABLE")
+                self.assertEqual(result["reasons"], ["invalid_token_total"])
+
     def test_invalid_hash_is_rejected(self):
         with self.assertRaises(EvidenceError):
             make_envelope(

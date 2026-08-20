@@ -39,6 +39,20 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _canonical_fingerprint(value: Any) -> str | None:
+    try:
+        payload = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return _sha256_bytes(payload)
+
+
 def _bounded_label(value: Any, allowed: set[str], fallback: str = "other") -> str:
     return value if isinstance(value, str) and value in allowed else fallback
 
@@ -117,8 +131,8 @@ def _numeric_usage(value: Any) -> dict[str, int]:
     result: dict[str, int] = {}
     for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
         number = value.get(key)
-        if isinstance(number, (int, float)) and not isinstance(number, bool):
-            result[key] = int(number)
+        if isinstance(number, int) and not isinstance(number, bool) and number >= 0:
+            result[key] = number
     return result
 
 
@@ -163,50 +177,93 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
         if not isinstance(identity, str) or not identity:
             anonymous_ordinal += 1
             identity = f"anonymous-{anonymous_ordinal}"
-        state = item_states.setdefault(identity, {"type": item_type, "started": False, "completed": False})
+        state = item_states.setdefault(identity, {
+            "type": item_type,
+            "started": False,
+            "completed": False,
+            "terminal_event_count": 0,
+            "terminal_conflict": False,
+        })
         if state["type"] != item_type:
             state["type_conflict"] = True
         if event_type == "item.started":
             state["started"] = True
         if event_type == "item.completed":
             state["completed"] = True
-            state["status"] = _bounded_label(item.get("status"), ITEM_STATUSES, "unknown")
+            terminal: dict[str, Any] = {
+                "type": item_type,
+                "status": _bounded_label(item.get("status"), ITEM_STATUSES, "unknown"),
+            }
+            signature_payload: dict[str, Any] = dict(terminal)
             if item_type == "command_execution":
                 exit_code = item.get("exit_code")
-                state["exit_code"] = exit_code if isinstance(exit_code, int) else None
-                state["output_chars"] = len(str(item.get("aggregated_output") or ""))
+                terminal["exit_code"] = (
+                    exit_code
+                    if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                    else None
+                )
+                terminal["output_chars"] = len(str(item.get("aggregated_output") or ""))
+                signature_payload.update({
+                    "exit_code": terminal["exit_code"],
+                    "aggregated_output": item.get("aggregated_output"),
+                })
             elif item_type == "file_change":
                 changes = item.get("changes") if isinstance(item.get("changes"), list) else []
-                state["change_count"] = len(changes)
-                state["change_kind_counts"] = dict(sorted(Counter(
+                terminal["change_count"] = len(changes)
+                terminal["change_kind_counts"] = dict(sorted(Counter(
                     _bounded_label(change.get("kind"), CHANGE_KINDS, "other")
                     for change in changes if isinstance(change, dict)
                 ).items()))
+                signature_payload["changes"] = changes
+            else:
+                signature_payload["item"] = item
+            signature = _canonical_fingerprint(signature_payload)
+            state["terminal_event_count"] += 1
+            if signature is None:
+                state["terminal_conflict"] = True
+            if "terminal_signature" not in state:
+                state["terminal_signature"] = signature
+                state["terminal"] = terminal
+            elif state["terminal_signature"] != signature:
+                state["terminal_conflict"] = True
 
     actions: list[dict[str, Any]] = []
+    duplicate_terminal_event_count = 0
+    conflicting_terminal_id_count = 0
     for state in item_states.values():
-        item_type = state["type"]
+        terminal = state.get("terminal") if isinstance(state.get("terminal"), dict) else {}
+        item_type = state["type"] if not state.get("type_conflict") else "other"
         if item_type not in {"command_execution", "file_change", "mcp_tool_call", "web_search"}:
-            continue
-        if not state.get("completed"):
+            if state.get("type_conflict") and state.get("completed"):
+                item_type = "other"
+            else:
+                continue
+        duplicate_terminal_event_count += max(0, int(state.get("terminal_event_count", 0)) - 1)
+        conflict = bool(state.get("type_conflict") or state.get("terminal_conflict"))
+        if conflict:
+            conflicting_terminal_id_count += 1
+        if conflict:
+            outcome = "unknown_conflicting_results"
+        elif not state.get("completed"):
             outcome = "missing_terminal_event"
-        elif item_type == "command_execution" and state.get("exit_code") not in (0, None):
+        elif item_type == "command_execution" and terminal.get("exit_code") not in (0, None):
             outcome = "error"
         else:
-            outcome = _status_outcome(state.get("status"))
+            outcome = _status_outcome(terminal.get("status"))
         action = {
             "action_type": item_type,
             "started_event_present": bool(state.get("started")),
             "completed_event_present": bool(state.get("completed")),
             "outcome_class": outcome,
+            "terminal_evidence_conflict": conflict,
             "identity_or_content_emitted": False,
         }
         if item_type == "command_execution":
-            action["exit_code"] = state.get("exit_code")
-            action["output_chars"] = int(state.get("output_chars", 0))
+            action["exit_code"] = None if conflict else terminal.get("exit_code")
+            action["output_chars"] = None if conflict else int(terminal.get("output_chars", 0))
         elif item_type == "file_change":
-            action["change_count"] = int(state.get("change_count", 0))
-            action["change_kind_counts"] = state.get("change_kind_counts", {})
+            action["change_count"] = None if conflict else int(terminal.get("change_count", 0))
+            action["change_kind_counts"] = {} if conflict else terminal.get("change_kind_counts", {})
         actions.append(action)
 
     completed_turn_usages = [
@@ -260,6 +317,8 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
         },
         "action_chain": {
             "structured_action_count": len(actions),
+            "duplicate_terminal_event_count": duplicate_terminal_event_count,
+            "conflicting_terminal_id_count": conflicting_terminal_id_count,
             "action_type_counts": dict(sorted(Counter(row["action_type"] for row in actions).items())),
             "outcome_counts": dict(sorted(Counter(row["outcome_class"] for row in actions).items())),
             "actions": actions,

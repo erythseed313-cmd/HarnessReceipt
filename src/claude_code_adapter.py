@@ -54,6 +54,20 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _canonical_fingerprint(value: Any) -> str | None:
+    try:
+        payload = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return _sha256_bytes(payload)
+
+
 def _read_json(path: Path) -> tuple[bytes, dict[str, Any]]:
     raw = path.read_bytes()
     value = json.loads(raw)
@@ -97,8 +111,8 @@ def _normalized_usage(value: Any) -> dict[str, int]:
     result: dict[str, int] = {}
     for key, target in aliases.items():
         number = value.get(key)
-        if isinstance(number, (int, float)) and not isinstance(number, bool):
-            result[target] = int(number)
+        if isinstance(number, int) and not isinstance(number, bool) and number >= 0:
+            result[target] = number
     return result
 
 
@@ -197,6 +211,8 @@ def analyze_claude_code(
     transcript_model_names: set[str] = set()
     visible_user_prompts = 0
     tool_result_message_rows = 0
+    duplicate_tool_result_rows = 0
+    conflicting_tool_result_ids: set[str] = set()
     tool_uses: dict[str, dict[str, Any]] = {}
     tool_results: dict[str, dict[str, Any]] = {}
 
@@ -245,12 +261,28 @@ def analyze_claude_code(
                 }
             if block.get("type") == "tool_result":
                 identity = str(block.get("tool_use_id") or "")
-                if not identity or identity in tool_results:
+                if not identity:
+                    continue
+                is_error = block.get("is_error") if isinstance(block.get("is_error"), bool) else None
+                result_bytes = len(json.dumps(block.get("content"), ensure_ascii=False, sort_keys=True))
+                signature = _canonical_fingerprint({
+                    "is_error": is_error,
+                    "content": block.get("content"),
+                })
+                if identity in tool_results:
+                    duplicate_tool_result_rows += 1
+                    if signature is None or tool_results[identity]["_signature"] != signature:
+                        tool_results[identity]["conflict"] = True
+                        conflicting_tool_result_ids.add(identity)
                     continue
                 tool_results[identity] = {
-                    "is_error": block.get("is_error") is True,
-                    "result_bytes": len(json.dumps(block.get("content"), ensure_ascii=False, sort_keys=True)),
+                    "is_error": is_error,
+                    "result_bytes": result_bytes,
+                    "conflict": signature is None,
+                    "_signature": signature,
                 }
+                if signature is None:
+                    conflicting_tool_result_ids.add(identity)
 
     cli_receipt_hashes: list[str] = []
     cli_turns = 0
@@ -300,18 +332,23 @@ def analyze_claude_code(
     for identity, proposal in tool_uses.items():
         result = tool_results.get(identity)
         denied = identity in permission_denials
-        if denied:
+        if result is not None and result.get("conflict") is True:
+            outcome = "unknown_conflicting_results"
+        elif denied:
             outcome = "permission_denied"
         elif result is None:
             outcome = "missing_result"
-        elif result.get("is_error"):
+        elif result.get("is_error") is True:
             outcome = "error"
-        else:
+        elif result.get("is_error") is False:
             outcome = "completed"
+        else:
+            outcome = "unknown_untyped_result"
         chains.append({
             **proposal,
             "outcome_class": outcome,
             "result_present": result is not None,
+            "result_evidence_conflict": bool(result and result.get("conflict")),
             "permission_denial_receipt": denied,
         })
 
@@ -348,6 +385,8 @@ def analyze_claude_code(
             "duplicate_assistant_rows": duplicate_message_rows,
             "duplicate_usage_conflicts": duplicate_usage_conflicts,
             "tool_result_message_row_count": tool_result_message_rows,
+            "duplicate_tool_result_row_count": duplicate_tool_result_rows,
+            "conflicting_tool_result_id_count": len(conflicting_tool_result_ids),
         },
         "model_call_ledger": {
             "main_call_count_from_distinct_message_id": main_calls,

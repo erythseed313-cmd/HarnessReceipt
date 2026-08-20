@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-alpha.2 - 2026-08-20
+
+- Made duplicate terminal and tool-result handling fail closed across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw: equivalent duplicates are tolerated, while conflicting evidence stays unknown.
+- Rejected negative, fractional, boolean, and non-finite usage values instead of truncating or aggregating them; negative OpenClaw effect byte counts now remain unknown.
+- Removed the last active `harness-scope-readonly` request identifier from the DSH live-read path.
+- Reordered the adapter overview to lead with Claude Code, Codex CLI, and OpenClaw; no adapter support claim was added.
+- Added adversarial regression coverage for conflicting and equivalent duplicate results, invalid numeric evidence, and the renamed DSH request identifier.
+
 ## 0.1.0-alpha.1 - 2026-08-20
 
 - Renamed the project from HarnessScope to HarnessReceipt after discovering a prior, closely related public project using the original name.
