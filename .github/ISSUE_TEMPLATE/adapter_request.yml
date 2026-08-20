@@ -1,0 +1,28 @@
+name: Adapter request
+description: Propose support for a documented harness ledger.
+title: "[adapter] "
+labels: [adapter]
+body:
+  - type: input
+    attributes:
+      label: Harness and version
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Public schema or documentation
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Evidence layers exposed
+      description: Which turns, model calls, permissions, tool results, effects, or recovery records are visible?
+    validations:
+      required: true
+  - type: checkboxes
+    attributes:
+      label: Privacy confirmation
+      options:
+        - label: I have not included real prompts, logs, paths, identifiers, credentials, or account details.
+          required: true
+

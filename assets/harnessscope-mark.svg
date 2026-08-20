@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">HarnessScope interlocking HS monogram</title>
+  <path fill="#14213D" d="M9 10h9v18h15V10h9v44h-9V37H18v17H9z"/>
+  <g transform="translate(2.46 3.10) scale(.92)">
+    <path fill="none" stroke="#2CB5A8" stroke-width="9" stroke-linecap="round" d="M52 17c-9-6-19-4-19 4 0 6 6 8 13 11 8 4 10 10 6 16-5 7-15 6-23 0"/>
+  </g>
+</svg>

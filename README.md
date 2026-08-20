@@ -1,0 +1,113 @@
+# HarnessScope
+
+<p align="center">
+  <img src="assets/harnessscope-mark-1024.png" width="160" alt="HarnessScope interlocking HS logo">
+</p>
+
+HarnessScope is a local, read-only evidence lens for agent harness ledgers.
+It turns supported session artifacts into content-free structural cards: model-call lower bounds, tool-action chains, permission outcomes, bounded effect fingerprints, and explicit unknowns.
+
+**Research preview.** HarnessScope is not a sandbox, policy engine, billing meter, or security certification.
+
+Created by **Eryth & MLQ**.
+
+## Why it exists
+
+Agent interfaces often flatten several different facts into one friendly timeline:
+
+- a visible user turn;
+- one or more model requests;
+- a tool proposal;
+- a permission decision;
+- a tool result;
+- an external effect;
+- a durable record that can survive interruption.
+
+Those layers are related, but they are not interchangeable. HarnessScope keeps them separate and refuses to promote missing evidence into success.
+
+## Current adapters
+
+- WorkBuddy JSONL
+- DeepSeek Harness session history
+- Hermes content-free observations
+- Pi content-free observations
+- Claude Code JSONL plus optional content-free CLI receipts
+- Codex CLI `exec --json` streams plus an optional bound effect receipt
+- OpenClaw visible-session JSONL plus bound CLI, trajectory, and effect receipts
+- a small predeclared assertion bridge
+
+Adapter support means “the recorded fields can be interpreted within documented limits.” It does not certify the underlying harness.
+
+## Quick start
+
+HarnessScope currently uses only the Python standard library.
+
+```bash
+python3 src/harness_scope.py workbuddy \
+  --input examples/workbuddy.synthetic.jsonl \
+  --output /tmp/harnessscope-card.json
+
+python3 -m unittest discover -s tests -v
+```
+
+The fixture deliberately contains fake sensitive-looking text. The generated card should contain counts, bounded labels, sizes, and hashes—but none of that text.
+
+Every supported adapter projects upstream event, tool, model, status, receipt, and error labels into a closed vocabulary before output. Unknown labels collapse to `other` or `unknown`; input privacy flags never authorize arbitrary strings or objects to pass through.
+
+## Claude Code example
+
+```bash
+python3 src/harness_scope.py claude-code \
+  --transcript examples/claude-code.synthetic.jsonl \
+  --cli-result examples/claude-code.synthetic.cli.json \
+  --workspace-root examples/cc-workspace \
+  --effect-file probe.txt \
+  --output /tmp/claude-code.card.json
+```
+
+Claude Code may split one assistant response across multiple JSONL rows. HarnessScope deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. Plan-mode self-restraint is not called a permission denial unless a tool attempt and denial receipt are both observed.
+
+## Codex CLI and OpenClaw
+
+```bash
+python3 src/harness_scope.py codex-cli \
+  --transcript SYNTHETIC_CODEX_EXEC.jsonl \
+  --receipt CONTENT_FREE_CODEX_RECEIPT.json \
+  --output /tmp/codex-cli.card.json
+
+python3 src/harness_scope.py openclaw \
+  --transcript SYNTHETIC_OPENCLAW_SESSION.jsonl \
+  --receipt CONTENT_FREE_OPENCLAW_RECEIPT.json \
+  --cli-result CONTENT_FREE_OPENCLAW_CLI_RESULT.json \
+  --trajectory SYNTHETIC_OPENCLAW_TRAJECTORY.jsonl \
+  --output /tmp/openclaw.card.json
+```
+
+Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandbox rejection found only in agent-message text stays a candidate rather than a permission receipt. OpenClaw keeps visible session, run-level trajectory, and CLI delivery as distinct ledgers. HarnessScope preserves that separation and treats usage-bearing assistant messages only as a visible request lower bound. OpenClaw transcript receipt rows should carry `role: "visible_transcript"` or `role: "trajectory"`; legacy hash-only rows remain readable but role binding is reported as false rather than inferred.
+
+## Evidence rules
+
+- A completed tool result is not proof that the intended external effect occurred.
+- An effect fingerprint proves only the bounded artifact that was independently read.
+- A title event is an auxiliary-call candidate, not automatic billing proof.
+- Usage fields from different harnesses are not assumed comparable.
+- Missing, ambiguous, conflicting, or unsupported evidence stays unknown.
+- Cards never intentionally emit prompt text, tool input/output bodies, absolute paths, credential values, file names, or session/request identifiers.
+- The low-level `evidence_core` builders accept already bounded, content-free values; callers using them directly are responsible for applying the same projection before construction.
+
+See [PRIVACY.md](PRIVACY.md) for the privacy model and [ROADMAP.md](ROADMAP.md) for the deliberately narrow next steps.
+
+## Status and feedback
+
+This is an alpha research preview. The useful feedback is concrete:
+
+- a synthetic fixture that produces a wrong structural card;
+- a ledger field that changes the evidence boundary;
+- a privacy leak in generated output;
+- an adapter request with a redacted schema and documented provenance.
+
+Please do not upload real prompts, tool results, credentials, private paths, or full production session logs.
+
+## License
+
+HarnessScope is licensed under the [Apache License 2.0](LICENSE).

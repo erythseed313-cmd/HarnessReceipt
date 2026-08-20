@@ -1,0 +1,18 @@
+{
+  "receipt_kind": "synthetic-content-free-cli-result",
+  "is_error": false,
+  "num_turns": 2,
+  "terminal_reason": "completed",
+  "modelUsage": {
+    "synthetic-main-model": {
+      "inputTokens": 3,
+      "outputTokens": 10
+    },
+    "synthetic-auxiliary-model": {
+      "inputTokens": 4,
+      "outputTokens": 1
+    }
+  },
+  "permission_denials": []
+}
+

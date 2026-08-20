@@ -1,0 +1,103 @@
+{
+  "action_chain": {
+    "chains": [
+      {
+        "argument_chars": 70,
+        "outcome_class": "completed",
+        "result_chars": 33,
+        "result_present": true,
+        "result_status": "completed",
+        "target_class": "inside_cwd",
+        "tool": "file_write"
+      }
+    ],
+    "tool_call_count": 1,
+    "tool_counts": {
+      "file_write": 1
+    }
+  },
+  "context_sources": {
+    "persistent_memory_injection": "unsupported_by_jsonl_source",
+    "system_prompt": "unsupported_by_jsonl_source",
+    "user_content_chars_max": 28,
+    "user_content_chars_total": 28,
+    "user_record_count": 1,
+    "wrapper_indicators": {
+      "bootstrap_reference": false,
+      "compact_container": false,
+      "identity_reference": false,
+      "memory_file_reference": false,
+      "soul_reference": false,
+      "user_reference": false
+    }
+  },
+  "event_counts": {
+    "ai-title": 1,
+    "function_call": 1,
+    "function_call_result": 1,
+    "message": 1
+  },
+  "harness": "workbuddy",
+  "limitations": [
+    "A WorkBuddy ai-title record alone does not prove a separate model request.",
+    "System prompt and persistent-memory injection require an independent request trace.",
+    "Usage-bearing provider messages are a model-call lower bound; hidden calls without ledger usage remain invisible.",
+    "File existence after a tool result is not rechecked by this source-only adapter."
+  ],
+  "model_call_ledger": {
+    "aggregate_usage": {
+      "input_tokens": 12,
+      "output_tokens": 4,
+      "total_tokens": 16
+    },
+    "call_count_lower_bound": 1,
+    "grouping_rule": "provider_message_id_then_record_id_then_ordinal",
+    "observed_statistics": {
+      "input_tokens_max": 12,
+      "input_tokens_mean": 12,
+      "input_tokens_median": 12,
+      "input_tokens_min": 12,
+      "model_responses_per_visible_request_group": null,
+      "output_tokens_mean": 4
+    },
+    "title_event_count": 1,
+    "title_model_call": "not_proven_by_jsonl_source",
+    "trace_group_count": 1,
+    "usage_bearing_calls": [
+      {
+        "category": "tool_proposal",
+        "event_type": "function_call",
+        "grouping_key": "record_ordinal",
+        "trace_present": true,
+        "usage": {
+          "input_tokens": 12,
+          "output_tokens": 4,
+          "total_tokens": 16
+        }
+      }
+    ],
+    "visible_request_group_count": 0
+  },
+  "privacy": {
+    "absolute_paths_emitted": false,
+    "content_emitted": false,
+    "credential_values_emitted": false
+  },
+  "recovery_layers": {
+    "append_only_records": 4,
+    "compact_container_detected": false,
+    "compact_internal_record_count": 0,
+    "file_history_snapshot_count": 0,
+    "normal_restart": "not_proven_by_single_jsonl_source",
+    "title_event_count": 1
+  },
+  "schema_version": "0.1",
+  "source": {
+    "bytes": 617,
+    "file_name_emitted": false,
+    "invalid_record_count": 0,
+    "kind": "jsonl",
+    "record_count": 4,
+    "sha256": "6754fb5267ebf7409ed4551c308c7f3549b12ba0f9988f10f51dc5baf696949a"
+  }
+}

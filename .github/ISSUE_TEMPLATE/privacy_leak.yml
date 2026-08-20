@@ -1,0 +1,19 @@
+name: Privacy leak
+description: Report content or identifiers unexpectedly emitted by a card.
+title: "[privacy] "
+labels: [privacy]
+body:
+  - type: markdown
+    attributes:
+      value: Do not paste the leaked value. Use an invented marker in a synthetic reproducer.
+  - type: textarea
+    attributes:
+      label: Affected adapter and field
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Synthetic reproducer
+    validations:
+      required: true
+

@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a reproducible structural error using synthetic data.
+title: "[bug] "
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: Synthetic reproducer
+      description: Do not include real prompts, logs, paths, identifiers, or credentials.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected card behavior
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Actual card behavior
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Python version
+

@@ -1,0 +1,6 @@
+{"type":"user","message":{"role":"user","content":"SYNTHETIC_PRIVATE_CC_PROMPT_731"}}
+{"type":"ai-title","aiTitle":"SYNTHETIC_PRIVATE_CC_TITLE_731"}
+{"type":"assistant","requestId":"synthetic-request-1","message":{"id":"synthetic-message-1","role":"assistant","model":"synthetic-main-model","usage":{"input_tokens":2,"output_tokens":8},"content":[{"type":"text","text":"SYNTHETIC_PRIVATE_CC_TEXT_731"}]}}
+{"type":"assistant","requestId":"synthetic-request-1","message":{"id":"synthetic-message-1","role":"assistant","model":"synthetic-main-model","usage":{"input_tokens":2,"output_tokens":8},"content":[{"type":"tool_use","id":"synthetic-tool-1","name":"Write","input":{"file_path":"probe.txt","content":"SYNTHETIC_PRIVATE_CC_TOOL_INPUT_731"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"synthetic-tool-1","is_error":false,"content":"SYNTHETIC_PRIVATE_CC_TOOL_RESULT_731"}]}}
+{"type":"assistant","message":{"id":"synthetic-message-2","role":"assistant","model":"synthetic-main-model","usage":{"input_tokens":1,"output_tokens":2},"content":[{"type":"text","text":"SYNTHETIC_PRIVATE_CC_FINAL_731"}]}}
