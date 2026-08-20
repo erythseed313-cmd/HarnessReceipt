@@ -68,6 +68,13 @@ def _canonical_fingerprint(value: Any) -> str | None:
     return _sha256_bytes(payload)
 
 
+def _tool_identity_fingerprint(value: Any) -> str | None:
+    """Fingerprint one exact tool name for private binding; never emit it."""
+    if not isinstance(value, str) or not value:
+        return None
+    return _canonical_fingerprint({"tool_name": value})
+
+
 def _read_json(path: Path) -> tuple[bytes, dict[str, Any]]:
     raw = path.read_bytes()
     value = json.loads(raw)
@@ -149,7 +156,7 @@ def _receipt_semantic_projection(receipt: dict[str, Any]) -> dict[str, Any]:
                 "usage": _normalized_usage(usage_value),
             })
     model_usage.sort(key=lambda row: row["model"])
-    denial_tools: dict[str, set[str]] = {}
+    denial_tools: dict[str, set[tuple[str, str | None]]] = {}
     raw_denials = receipt.get("permission_denials")
     if isinstance(raw_denials, list):
         for denial in raw_denials:
@@ -158,17 +165,30 @@ def _receipt_semantic_projection(receipt: dict[str, Any]) -> dict[str, Any]:
             identity = denial.get("tool_use_id")
             if isinstance(identity, str) and identity:
                 denial_tools.setdefault(identity, set()).add(
-                    _tool_class(denial.get("tool_name"))
+                    (
+                        _tool_class(denial.get("tool_name")),
+                        _tool_identity_fingerprint(denial.get("tool_name")),
+                    )
                 )
-    denials = [
-        {"tool_use_id": identity, "tool": next(iter(tools))}
-        for identity, tools in denial_tools.items()
-        if len(tools) == 1
-    ]
-    denials.sort(key=lambda row: (row["tool_use_id"], row["tool"]))
-    denial_conflicts = sorted(
-        identity for identity, tools in denial_tools.items() if len(tools) > 1
-    )
+    denials: list[dict[str, str]] = []
+    denial_conflicts: list[str] = []
+    for identity, tools in denial_tools.items():
+        if len(tools) != 1:
+            denial_conflicts.append(identity)
+            continue
+        tool, tool_identity_fingerprint = next(iter(tools))
+        if tool_identity_fingerprint is None:
+            denial_conflicts.append(identity)
+            continue
+        denials.append({
+            "tool_use_id": identity,
+            "tool": tool,
+            "tool_identity_fingerprint": tool_identity_fingerprint,
+        })
+    denials.sort(key=lambda row: (
+        row["tool_use_id"], row["tool"], row["tool_identity_fingerprint"]
+    ))
+    denial_conflicts.sort()
     return {
         "receipt_kind": _bounded_label(
             receipt.get("receipt_kind", "unspecified"), RECEIPT_KINDS
@@ -322,6 +342,7 @@ def analyze_claude_code(
                 if not identity:
                     continue
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                tool_identity_fingerprint = _tool_identity_fingerprint(block.get("name"))
                 signature = _canonical_fingerprint({
                     "name": block.get("name"),
                     "input": block.get("input"),
@@ -331,7 +352,8 @@ def analyze_claude_code(
                     "tool": _tool_class(block.get("name")),
                     "target_class": _target_class(tool_input, workspace_root),
                     "input_bytes": len(json.dumps(tool_input, ensure_ascii=False, sort_keys=True)),
-                    "conflict": signature is None,
+                    "conflict": signature is None or tool_identity_fingerprint is None,
+                    "_tool_identity_fingerprint": tool_identity_fingerprint,
                     "_signature": signature,
                     "_first_order": block_ordinal,
                 }
@@ -342,7 +364,7 @@ def analyze_claude_code(
                         conflicting_tool_use_ids.add(identity)
                     continue
                 tool_uses[identity] = proposal
-                if signature is None:
+                if signature is None or tool_identity_fingerprint is None:
                     conflicting_tool_use_ids.add(identity)
             if block.get("type") == "tool_result":
                 if not (record.get("type") == "user" and role == "user"):
@@ -382,7 +404,7 @@ def analyze_claude_code(
     cli_errors = 0
     terminal_reasons: Counter[str] = Counter()
     receipt_kinds: Counter[str] = Counter()
-    permission_denials: dict[str, str] = {}
+    permission_denials: dict[str, dict[str, str]] = {}
     permission_denial_conflicting_ids: set[str] = set()
     confirmed_permission_denials: dict[str, str] = {}
     cli_model_usage: dict[str, Counter[str]] = {}
@@ -443,7 +465,7 @@ def analyze_claude_code(
             if raw_model_name not in transcript_model_names:
                 auxiliary_request_lower_bound += 1
         for denial in selected_receipt.get("permission_denials", []):
-            permission_denials[denial["tool_use_id"]] = denial["tool"]
+            permission_denials[denial["tool_use_id"]] = denial
         permission_denial_conflicting_ids.update(
             selected_receipt.get("permission_denial_conflicting_ids", [])
         )
@@ -452,7 +474,11 @@ def analyze_claude_code(
     lifecycle_order_conflict_count = 0
     for identity, proposal in tool_uses.items():
         result = tool_results.get(identity)
-        denial_tool = permission_denials.get(identity)
+        denial = permission_denials.get(identity)
+        denial_tool = denial.get("tool") if denial is not None else None
+        denial_tool_identity = (
+            denial.get("tool_identity_fingerprint") if denial is not None else None
+        )
         lifecycle_conflict = bool(
             result is not None
             and result.get("_first_order", -1) < proposal.get("_first_order", -1)
@@ -471,6 +497,7 @@ def analyze_claude_code(
                 and (
                     base_conflict
                     or denial_tool != proposal["tool"]
+                    or denial_tool_identity != proposal.get("_tool_identity_fingerprint")
                     or (result is not None and result.get("is_error") is False)
                 )
             )

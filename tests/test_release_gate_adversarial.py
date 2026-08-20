@@ -822,6 +822,86 @@ class ProposalAndLifecycleGateTests(unittest.TestCase):
                     valid["permission_ledger"]["cli_permission_denial_count"], 1
                 )
 
+    def test_claude_denials_bind_exact_private_tool_identity_before_projection(self):
+        def analyze(proposal_name, denial_groups):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                transcript = root / "claude.jsonl"
+                write_jsonl(transcript, [{
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [{
+                        "type": "tool_use", "id": "same",
+                        "name": proposal_name, "input": {},
+                    }]},
+                }])
+                transcript_hash = hashlib.sha256(transcript.read_bytes()).hexdigest()
+                receipts = []
+                for index, denials in enumerate(denial_groups):
+                    receipt = root / f"receipt-{index}.json"
+                    receipt.write_text(json.dumps({
+                        "transcript_sha256": transcript_hash,
+                        "permission_denials": denials,
+                    }), encoding="utf-8")
+                    receipts.append(receipt)
+                return analyze_claude_code(transcript, receipts)
+
+        negative_cases = (
+            ("Edit", [{"tool_use_id": "same", "tool_name": "MultiEdit"}]),
+            (
+                "mcp__alpha__read",
+                [{"tool_use_id": "same", "tool_name": "mcp__beta__write"}],
+            ),
+            ("mcp__alpha__read", [{"tool_use_id": "same"}]),
+            ("mcp__alpha__read", [{"tool_use_id": "same", "tool_name": 7}]),
+            (
+                "mcp__alpha__read",
+                [
+                    {"tool_use_id": "same", "tool_name": "mcp__alpha__read"},
+                    {"tool_use_id": "same", "tool_name": "mcp__beta__write"},
+                ],
+            ),
+        )
+        for proposal_name, denials in negative_cases:
+            with self.subTest(proposal_name=proposal_name, denials=denials):
+                card = analyze(proposal_name, [denials])
+                chain = card["action_chain"]["chains"][0]
+                self.assertEqual(chain["outcome_class"], "unknown_conflicting_results")
+                self.assertTrue(chain["permission_denial_evidence_conflict"])
+                self.assertEqual(
+                    card["permission_ledger"]["cli_permission_denial_count"], 0
+                )
+                serialized = json.dumps(card)
+                self.assertNotIn("mcp__alpha__read", serialized)
+                self.assertNotIn("mcp__beta__write", serialized)
+
+        for proposal_name in ("Write", "mcp__alpha__read"):
+            with self.subTest(valid_identity=proposal_name):
+                denials = [
+                    {"tool_use_id": "same", "tool_name": proposal_name},
+                    {"tool_use_id": "same", "tool_name": proposal_name},
+                ]
+                card = analyze(proposal_name, [denials])
+                chain = card["action_chain"]["chains"][0]
+                self.assertEqual(chain["outcome_class"], "permission_denied")
+                self.assertFalse(chain["permission_denial_evidence_conflict"])
+                self.assertEqual(
+                    card["permission_ledger"]["cli_permission_denial_count"], 1
+                )
+                self.assertNotIn(proposal_name, json.dumps(card))
+
+        cross_receipt = analyze("mcp__alpha__read", [
+            [{"tool_use_id": "same", "tool_name": "mcp__alpha__read"}],
+            [{"tool_use_id": "same", "tool_name": "mcp__beta__write"}],
+        ])
+        self.assertEqual(cross_receipt["source"]["cli_result_conflict_count"], 1)
+        self.assertNotEqual(
+            cross_receipt["action_chain"]["chains"][0]["outcome_class"],
+            "permission_denied",
+        )
+        self.assertEqual(
+            cross_receipt["permission_ledger"]["cli_permission_denial_count"], 0
+        )
+
     def test_claude_wrong_role_tool_blocks_do_not_complete(self):
         rows = [
             {"type": "assistant", "message": {"role": "assistant", "content": [
