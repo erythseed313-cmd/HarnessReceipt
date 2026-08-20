@@ -270,13 +270,19 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
                     "aggregated_output": item.get("aggregated_output"),
                 })
             elif item_type == "file_change":
-                changes = item.get("changes") if isinstance(item.get("changes"), list) else []
-                terminal["change_count"] = len(changes)
-                terminal["change_kind_counts"] = dict(sorted(Counter(
-                    _bounded_label(change.get("kind"), CHANGE_KINDS, "other")
-                    for change in changes if isinstance(change, dict)
-                ).items()))
-                signature_payload["changes"] = changes
+                changes_observed = isinstance(item.get("changes"), list)
+                changes = item.get("changes") if changes_observed else []
+                terminal["changes_observed"] = changes_observed
+                terminal["change_count"] = len(changes) if changes_observed else None
+                terminal["change_kind_counts"] = (
+                    dict(sorted(Counter(
+                        _bounded_label(change.get("kind"), CHANGE_KINDS, "other")
+                        for change in changes if isinstance(change, dict)
+                    ).items()))
+                    if changes_observed else None
+                )
+                signature_payload["changes_observed"] = changes_observed
+                signature_payload["changes"] = changes if changes_observed else None
             else:
                 signature_payload["item"] = item
             signature = _canonical_fingerprint(signature_payload)
@@ -343,8 +349,15 @@ def analyze_codex_cli(transcript_path: Path, receipt_path: Path | None = None) -
             action["exit_code"] = None if conflict else terminal.get("exit_code")
             action["output_chars"] = None if conflict else int(terminal.get("output_chars", 0))
         elif item_type == "file_change":
-            action["change_count"] = None if conflict else int(terminal.get("change_count", 0))
-            action["change_kind_counts"] = {} if conflict else terminal.get("change_kind_counts", {})
+            changes_observed = terminal.get("changes_observed") is True
+            action["change_count"] = (
+                int(terminal["change_count"])
+                if not conflict and changes_observed else None
+            )
+            action["change_kind_counts"] = (
+                terminal["change_kind_counts"]
+                if not conflict and changes_observed else None
+            )
         actions.append(action)
 
     completed_turn_usages = [

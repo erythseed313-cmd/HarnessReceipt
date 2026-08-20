@@ -819,13 +819,75 @@ def analyze_dsh(
             else:
                 unkeyed_results.append((position, event))
 
+    def fallback_candidates_for(
+        identity: str,
+        calls: list[tuple[int, dict[str, Any]]],
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Return only structurally valid unkeyed results for one call group."""
+        call_id = identity[3:] if identity.startswith("id:") else ""
+        if call_id and tool_results.get(call_id):
+            return []
+        proposal_signatures = {
+            canonical_fingerprint(
+                candidate.get("data") if isinstance(candidate.get("data"), dict) else None
+            )
+            for _, candidate in calls
+        }
+        if None in proposal_signatures or len(proposal_signatures) != 1:
+            return []
+        call_positions = [position for position, _ in calls]
+        call_seqs = [event_seq(candidate) for _, candidate in calls]
+        if not all(
+            seq is not None and tool_seq_counts[seq] == 1 for seq in call_seqs
+        ):
+            return []
+        if not all(left < right for left, right in zip(call_seqs, call_seqs[1:])):
+            return []
+        data = calls[0][1].get("data")
+        data = data if isinstance(data, dict) else {}
+        step = data.get("step")
+        turn = data.get("turn")
+        if not (explicit_marker(step) and explicit_marker(turn)):
+            return []
+
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        for candidate_position, candidate in unkeyed_results:
+            candidate_data = candidate.get("data")
+            candidate_seq = event_seq(candidate)
+            if not isinstance(candidate_data, dict):
+                continue
+            candidate_step = candidate_data.get("step")
+            candidate_turn = candidate_data.get("turn")
+            if not (explicit_marker(candidate_step) and explicit_marker(candidate_turn)):
+                continue
+            if type(candidate_step) is not type(step) or candidate_step != step:
+                continue
+            if type(candidate_turn) is not type(turn) or candidate_turn != turn:
+                continue
+            if result_signature(candidate) is None:
+                continue
+            if candidate_seq is None or tool_seq_counts[candidate_seq] != 1:
+                continue
+            if candidate_position <= max(call_positions) or candidate_seq <= max(call_seqs):
+                continue
+            candidates.append((candidate_position, candidate))
+        return candidates
+
+    fallback_candidates = {
+        identity: fallback_candidates_for(identity, calls)
+        for identity, calls in call_groups.items()
+    }
+    fallback_result_call_groups: dict[int, set[str]] = {}
+    for identity, candidates in fallback_candidates.items():
+        for result_position, _ in candidates:
+            fallback_result_call_groups.setdefault(result_position, set()).add(identity)
+
     action_chains: list[dict[str, Any]] = []
     duplicate_result_count = sum(max(0, len(rows) - 1) for rows in tool_results.values())
     duplicate_call_count = sum(max(0, len(rows) - 1) for rows in call_groups.values())
     conflicting_result_ids: set[str] = set()
     conflicting_call_ids: set[str] = set()
     lifecycle_order_conflict_count = 0
-    used_unkeyed_result_positions: set[int] = set()
     for identity, calls in call_groups.items():
         first_call_position, event = calls[0]
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
@@ -887,34 +949,15 @@ def analyze_dsh(
             else "none"
         )
         if result_event is None and not conflict:
-            step = data.get("step")
-            turn = data.get("turn")
-            candidates: list[tuple[int, dict[str, Any]]] = []
-            markers_supported = explicit_marker(step) and explicit_marker(turn)
-            valid_call_seqs = [seq for seq in call_seqs if seq is not None]
-            for candidate_position, candidate in unkeyed_results:
-                candidate_data = candidate.get("data")
-                candidate_seq = event_seq(candidate)
-                if candidate_position in used_unkeyed_result_positions:
-                    continue
-                if not markers_supported or not isinstance(candidate_data, dict):
-                    continue
-                if result_signature(candidate) is None:
-                    continue
-                if candidate_seq is None or tool_seq_counts[candidate_seq] != 1:
-                    continue
-                if candidate_position <= max(call_positions):
-                    continue
-                if not valid_call_seqs or candidate_seq <= max(valid_call_seqs):
-                    continue
-                if candidate_data.get("step") != step or candidate_data.get("turn") != turn:
-                    continue
-                candidates.append((candidate_position, candidate))
-            # Strict fallback only: one later unkeyed result in the same step/turn.
+            candidates = fallback_candidates.get(identity, [])
+            # Strict fallback only: the call and result must be unique candidates
+            # for one another, not merely first in iteration order.
             if len(candidates) == 1:
                 result_position, result_event = candidates[0]
-                used_unkeyed_result_positions.add(result_position)
-                pairing = "same_step_turn_unique"
+                if fallback_result_call_groups.get(result_position) == {identity}:
+                    pairing = "same_step_turn_unique"
+                else:
+                    result_event = None
         result_data = result_event.get("data") if isinstance(result_event, dict) else None
         result_data = result_data if isinstance(result_data, dict) else {}
         error = result_data.get("error") if isinstance(result_data.get("error"), dict) else {}

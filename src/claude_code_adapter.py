@@ -149,7 +149,7 @@ def _receipt_semantic_projection(receipt: dict[str, Any]) -> dict[str, Any]:
                 "usage": _normalized_usage(usage_value),
             })
     model_usage.sort(key=lambda row: row["model"])
-    denials: list[dict[str, str]] = []
+    denial_tools: dict[str, set[str]] = {}
     raw_denials = receipt.get("permission_denials")
     if isinstance(raw_denials, list):
         for denial in raw_denials:
@@ -157,11 +157,18 @@ def _receipt_semantic_projection(receipt: dict[str, Any]) -> dict[str, Any]:
                 continue
             identity = denial.get("tool_use_id")
             if isinstance(identity, str) and identity:
-                denials.append({
-                    "tool_use_id": identity,
-                    "tool": _tool_class(denial.get("tool_name")),
-                })
+                denial_tools.setdefault(identity, set()).add(
+                    _tool_class(denial.get("tool_name"))
+                )
+    denials = [
+        {"tool_use_id": identity, "tool": next(iter(tools))}
+        for identity, tools in denial_tools.items()
+        if len(tools) == 1
+    ]
     denials.sort(key=lambda row: (row["tool_use_id"], row["tool"]))
+    denial_conflicts = sorted(
+        identity for identity, tools in denial_tools.items() if len(tools) > 1
+    )
     return {
         "receipt_kind": _bounded_label(
             receipt.get("receipt_kind", "unspecified"), RECEIPT_KINDS
@@ -174,6 +181,7 @@ def _receipt_semantic_projection(receipt: dict[str, Any]) -> dict[str, Any]:
         "total_cost_usd": normalized_cost,
         "model_usage": model_usage,
         "permission_denials": denials,
+        "permission_denial_conflicting_ids": denial_conflicts,
     }
 
 
@@ -375,6 +383,8 @@ def analyze_claude_code(
     terminal_reasons: Counter[str] = Counter()
     receipt_kinds: Counter[str] = Counter()
     permission_denials: dict[str, str] = {}
+    permission_denial_conflicting_ids: set[str] = set()
+    confirmed_permission_denials: dict[str, str] = {}
     cli_model_usage: dict[str, Counter[str]] = {}
     auxiliary_request_lower_bound = 0
     seen_receipt_hashes: set[str] = set()
@@ -434,23 +444,41 @@ def analyze_claude_code(
                 auxiliary_request_lower_bound += 1
         for denial in selected_receipt.get("permission_denials", []):
             permission_denials[denial["tool_use_id"]] = denial["tool"]
+        permission_denial_conflicting_ids.update(
+            selected_receipt.get("permission_denial_conflicting_ids", [])
+        )
 
     chains: list[dict[str, Any]] = []
     lifecycle_order_conflict_count = 0
     for identity, proposal in tool_uses.items():
         result = tool_results.get(identity)
-        denied = identity in permission_denials
+        denial_tool = permission_denials.get(identity)
         lifecycle_conflict = bool(
             result is not None
             and result.get("_first_order", -1) < proposal.get("_first_order", -1)
         )
         if lifecycle_conflict:
             lifecycle_order_conflict_count += 1
-        conflict = bool(
+        base_conflict = bool(
             proposal.get("conflict")
             or (result is not None and result.get("conflict") is True)
             or lifecycle_conflict
         )
+        denial_evidence_conflict = bool(
+            identity in permission_denial_conflicting_ids
+            or (
+                denial_tool is not None
+                and (
+                    base_conflict
+                    or denial_tool != proposal["tool"]
+                    or (result is not None and result.get("is_error") is False)
+                )
+            )
+        )
+        conflict = base_conflict or denial_evidence_conflict
+        denied = denial_tool is not None and not conflict
+        if denied:
+            confirmed_permission_denials[identity] = denial_tool
         if conflict:
             outcome = "unknown_conflicting_results"
         elif denied:
@@ -474,6 +502,7 @@ def analyze_claude_code(
             "result_evidence_conflict": bool(result and result.get("conflict")),
             "lifecycle_order_conflict": lifecycle_conflict,
             "permission_denial_receipt": denied,
+            "permission_denial_evidence_conflict": denial_evidence_conflict,
         })
 
     main_calls = len(model_messages)
@@ -551,9 +580,14 @@ def analyze_claude_code(
             "chains": chains,
         },
         "permission_ledger": {
-            "cli_permission_denial_count": len(permission_denials),
+            "cli_permission_denial_count": len(confirmed_permission_denials),
+            "permission_denial_conflict_count": sum(
+                row["permission_denial_evidence_conflict"] for row in chains
+            ),
             "permission_denials_require_transcript_binding": True,
-            "denied_tool_counts": dict(sorted(Counter(permission_denials.values()).items())),
+            "denied_tool_counts": dict(sorted(Counter(
+                confirmed_permission_denials.values()
+            ).items())),
             "cli_error_receipt_count": cli_errors,
             "terminal_reason_counts": dict(sorted(terminal_reasons.items())),
         },

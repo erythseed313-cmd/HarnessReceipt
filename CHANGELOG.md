@@ -12,6 +12,9 @@
 - Deduplicated exact and semantically equivalent Claude Code CLI receipts; conflicting bound receipts no longer contribute aggregate turns, cost, usage, or permission facts.
 - Reordered the adapter overview to lead with Claude Code, Codex CLI, and OpenClaw; no adapter support claim was added.
 - Added adversarial regression coverage for conflicting and equivalent duplicate proposals/results, lifecycle inversion, unbound receipts, malformed evidence envelopes, and invalid numeric inputs.
+- Required DSH marker types to match exactly and made unkeyed fallback pairing bidirectionally unique, so one ambiguous result cannot be assigned by iteration order.
+- Made Claude Code permission denials conflict rather than override when their tool identity disagrees, duplicate denial rows disagree, or a bound transcript records a successful result.
+- Kept Codex `file_change` counts unknown when a terminal event omits `changes`, while preserving explicit empty lists as observed zero.
 
 ## 0.1.0-alpha.1 - 2026-08-20
 

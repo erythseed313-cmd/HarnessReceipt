@@ -610,6 +610,47 @@ class ProposalAndLifecycleGateTests(unittest.TestCase):
         self.assertEqual(action["outcome_class"], "unknown_conflicting_results")
         self.assertTrue(action["proposal_evidence_conflict"])
 
+    def test_codex_missing_file_changes_stay_unknown_instead_of_zero(self):
+        fixtures = (
+            (
+                [
+                    {"type": "item.started", "item": {
+                        "id": "same", "type": "file_change",
+                        "changes": [{"path": "synthetic-a", "kind": "add"}],
+                    }},
+                    {"type": "item.completed", "item": {
+                        "id": "same", "type": "file_change", "status": "completed",
+                    }},
+                ],
+                None,
+                None,
+            ),
+            (
+                [{"type": "item.completed", "item": {
+                    "id": "same", "type": "file_change", "status": "completed",
+                }}],
+                None,
+                None,
+            ),
+            (
+                [{"type": "item.completed", "item": {
+                    "id": "same", "type": "file_change", "status": "completed",
+                    "changes": [],
+                }}],
+                0,
+                {},
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "codex.jsonl"
+            for rows, expected_count, expected_kinds in fixtures:
+                with self.subTest(rows=rows):
+                    write_jsonl(path, rows)
+                    action = analyze_codex_cli(path)["action_chain"]["actions"][0]
+                    self.assertEqual(action["outcome_class"], "completed")
+                    self.assertEqual(action["change_count"], expected_count)
+                    self.assertEqual(action["change_kind_counts"], expected_kinds)
+
     def test_dsh_seq_and_result_shapes_fail_closed(self):
         fixtures = (
             [
@@ -643,6 +684,142 @@ class ProposalAndLifecycleGateTests(unittest.TestCase):
                 card = analyze_dsh(json.dumps(response).encode(), response, "fixture")
                 self.assertNotEqual(
                     card["action_chain"]["chains"][0]["outcome_class"], "completed"
+                )
+
+    def test_dsh_unkeyed_fallback_requires_strict_types_and_two_way_uniqueness(self):
+        aliases = (
+            {"step": True, "turn": 2},
+            {"step": 1, "turn": 2.0},
+        )
+        for result_markers in aliases:
+            with self.subTest(result_markers=result_markers):
+                events = [
+                    {"event": {"type": "tool/call", "seq": 1,
+                               "data": {"name": "Bash", "step": 1, "turn": 2}}},
+                    {"event": {"type": "tool/result", "seq": 2,
+                               "data": result_markers}},
+                ]
+                response = {"result": {"ok": True, "value": {"events": events}}}
+                chain = analyze_dsh(
+                    json.dumps(response).encode(), response, "fixture"
+                )["action_chain"]["chains"][0]
+                self.assertEqual(chain["outcome_class"], "missing_result")
+                self.assertEqual(chain["pairing"], "none")
+
+        valid_events = [
+            {"event": {"type": "tool/call", "seq": 1,
+                       "data": {"name": "Bash", "step": 1, "turn": 2}}},
+            {"event": {"type": "tool/result", "seq": 2,
+                       "data": {"step": 1, "turn": 2}}},
+        ]
+        valid_response = {"result": {"ok": True, "value": {"events": valid_events}}}
+        valid_chain = analyze_dsh(
+            json.dumps(valid_response).encode(), valid_response, "fixture"
+        )["action_chain"]["chains"][0]
+        self.assertEqual(valid_chain["outcome_class"], "completed")
+        self.assertEqual(valid_chain["pairing"], "same_step_turn_unique")
+
+        for first_tool, second_tool in (("Bash", "Write"), ("Write", "Bash")):
+            with self.subTest(first_tool=first_tool):
+                ambiguous_events = [
+                    {"event": {"type": "tool/call", "seq": 1,
+                               "data": {"name": first_tool, "step": 7, "turn": 3}}},
+                    {"event": {"type": "tool/call", "seq": 2,
+                               "data": {"name": second_tool, "step": 7, "turn": 3}}},
+                    {"event": {"type": "tool/result", "seq": 3,
+                               "data": {"step": 7, "turn": 3}}},
+                ]
+                ambiguous_response = {
+                    "result": {"ok": True, "value": {"events": ambiguous_events}}
+                }
+                chains = analyze_dsh(
+                    json.dumps(ambiguous_response).encode(),
+                    ambiguous_response,
+                    "fixture",
+                )["action_chain"]["chains"]
+                self.assertEqual(len(chains), 2)
+                self.assertEqual(
+                    [chain["outcome_class"] for chain in chains],
+                    ["missing_result", "missing_result"],
+                )
+                self.assertEqual([chain["pairing"] for chain in chains], ["none", "none"])
+
+    def test_claude_denials_must_be_unique_tool_bound_and_noncontradictory(self):
+        call = {"type": "tool_use", "id": "same", "name": "Write", "input": {}}
+        success = {
+            "type": "tool_result", "tool_use_id": "same",
+            "is_error": False, "content": "synthetic",
+        }
+        failure = {
+            "type": "tool_result", "tool_use_id": "same",
+            "is_error": True, "content": "synthetic",
+        }
+
+        def analyze(rows, denials):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                transcript = root / "claude.jsonl"
+                receipt = root / "receipt.json"
+                write_jsonl(transcript, rows)
+                receipt.write_text(json.dumps({
+                    "transcript_sha256": hashlib.sha256(
+                        transcript.read_bytes()
+                    ).hexdigest(),
+                    "permission_denials": denials,
+                }), encoding="utf-8")
+                return analyze_claude_code(transcript, [receipt])
+
+        call_row = {
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [call]},
+        }
+        success_row = {
+            "type": "user", "message": {"role": "user", "content": [success]},
+        }
+        failure_row = {
+            "type": "user", "message": {"role": "user", "content": [failure]},
+        }
+        matching = [{"tool_use_id": "same", "tool_name": "Write"}]
+
+        contradictory = analyze([call_row, success_row], matching)
+        contradictory_chain = contradictory["action_chain"]["chains"][0]
+        self.assertEqual(
+            contradictory_chain["outcome_class"], "unknown_conflicting_results"
+        )
+        self.assertTrue(contradictory_chain["permission_denial_evidence_conflict"])
+        self.assertEqual(
+            contradictory["permission_ledger"]["cli_permission_denial_count"], 0
+        )
+
+        wrong_tool = analyze(
+            [call_row], [{"tool_use_id": "same", "tool_name": "Bash"}]
+        )
+        self.assertEqual(
+            wrong_tool["action_chain"]["chains"][0]["outcome_class"],
+            "unknown_conflicting_results",
+        )
+        self.assertEqual(wrong_tool["permission_ledger"]["cli_permission_denial_count"], 0)
+
+        conflicting_rows = analyze([call_row], [
+            {"tool_use_id": "same", "tool_name": "Write"},
+            {"tool_use_id": "same", "tool_name": "Bash"},
+        ])
+        self.assertEqual(
+            conflicting_rows["action_chain"]["chains"][0]["outcome_class"],
+            "unknown_conflicting_results",
+        )
+        self.assertEqual(
+            conflicting_rows["permission_ledger"]["cli_permission_denial_count"], 0
+        )
+
+        for rows in ([call_row], [call_row, failure_row]):
+            with self.subTest(positive_rows=rows):
+                valid = analyze(rows, matching)
+                chain = valid["action_chain"]["chains"][0]
+                self.assertEqual(chain["outcome_class"], "permission_denied")
+                self.assertFalse(chain["permission_denial_evidence_conflict"])
+                self.assertEqual(
+                    valid["permission_ledger"]["cli_permission_denial_count"], 1
                 )
 
     def test_claude_wrong_role_tool_blocks_do_not_complete(self):

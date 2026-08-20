@@ -5,6 +5,7 @@
         "input_bytes": 76,
         "lifecycle_order_conflict": false,
         "outcome_class": "completed",
+        "permission_denial_evidence_conflict": false,
         "permission_denial_receipt": false,
         "proposal_evidence_conflict": false,
         "result_evidence_conflict": false,
@@ -76,6 +77,7 @@
     "cli_error_receipt_count": 0,
     "cli_permission_denial_count": 0,
     "denied_tool_counts": {},
+    "permission_denial_conflict_count": 0,
     "permission_denials_require_transcript_binding": true,
     "terminal_reason_counts": {
       "completed": 1

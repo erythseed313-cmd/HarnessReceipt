@@ -68,7 +68,7 @@ python3 src/harness_receipt.py claude-code \
   --output /tmp/claude-code.card.json
 ```
 
-Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. An optional CLI receipt affects turns, cost, model usage, or permission outcomes only when its `transcript_sha256` binds it to the analyzed transcript. Exact or semantically equivalent copies of one bound receipt count once; conflicting bound receipts contribute no aggregate fact. Plan-mode self-restraint is not called a permission denial unless a tool attempt and a bound denial receipt are both observed.
+Claude Code may split one assistant response across multiple JSONL rows. HarnessReceipt deduplicates by assistant `message.id`; conflicting duplicate usage is excluded rather than guessed. An optional CLI receipt affects turns, cost, model usage, or permission outcomes only when its `transcript_sha256` binds it to the analyzed transcript. Exact or semantically equivalent copies of one bound receipt count once; conflicting bound receipts contribute no aggregate fact. A denial must also identify the same proposed tool and must not contradict a successful transcript result; otherwise the action stays unknown. Plan-mode self-restraint is not called a permission denial unless a tool attempt and a bound denial receipt are both observed.
 
 Across WorkBuddy, DSH, Claude Code, Codex CLI, and OpenClaw, byte-equivalent duplicate proposals and terminal/result evidence are tolerated. Conflicting proposals, conflicting results, or a result observed before its proposal keep the action `unknown_conflicting_results`; HarnessReceipt does not choose the more convenient row or reuse one result for multiple conflicting actions.
 
@@ -90,7 +90,7 @@ python3 src/harness_receipt.py openclaw \
   --output /tmp/openclaw.card.json
 ```
 
-Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandbox rejection found only in agent-message text stays a candidate rather than a permission receipt. OpenClaw keeps visible session, run-level trajectory, and CLI delivery as distinct ledgers. HarnessReceipt preserves that separation and treats usage-bearing assistant messages only as a visible request lower bound. OpenClaw transcript receipt rows should carry `role: "visible_transcript"` or `role: "trajectory"`; legacy hash-only rows remain readable but role binding is reported as false rather than inferred.
+Codex CLI exposes aggregate turn usage, not an exact per-request ledger; a sandbox rejection found only in agent-message text stays a candidate rather than a permission receipt. When a completed `file_change` row omits `changes`, its count stays `null` rather than being reported as observed zero. OpenClaw keeps visible session, run-level trajectory, and CLI delivery as distinct ledgers. HarnessReceipt preserves that separation and treats usage-bearing assistant messages only as a visible request lower bound. OpenClaw transcript receipt rows should carry `role: "visible_transcript"` or `role: "trajectory"`; legacy hash-only rows remain readable but role binding is reported as false rather than inferred.
 
 ## Evidence rules
 
